@@ -1597,6 +1597,10 @@ onReachBottom(() => {
   background: #ffffff;
   border-radius: 20rpx;
   overflow: hidden;
+  /* 列向 flex：同排卡片被 .grid 的 flex 拉伸成等高后，靠 .p-meta 的 margin-top:auto
+     把多出来的高度压到销量行上方（销量贴底），而不是在商品名下面留一截空白 */
+  display: flex;
+  flex-direction: column;
   margin-bottom: 18rpx;
 }
 .p-cover-wrap {
@@ -1696,6 +1700,9 @@ onReachBottom(() => {
   line-height: 96rpx;
 }
 .p-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
   padding: 12rpx 14rpx 16rpx;
 }
 .p-name {
@@ -1703,7 +1710,10 @@ onReachBottom(() => {
   font-size: 25rpx;
   color: #111827;
   line-height: 1.35;
-  height: 68rpx;
+  /* 原来是固定 height: 68rpx（= 两行高度）。几乎所有商品名都只有一行，
+     于是名字下面永久空出一整行，看着像漏了内容（2026-11-29 用户反馈）。
+     改成自适应高度：一行就一行，超长最多两行，第三行截掉。 */
+  max-height: 68rpx;
   overflow: hidden;
 }
 /* 价格区分层（与分类页卡片完全一致）：
@@ -1757,7 +1767,9 @@ onReachBottom(() => {
 .p-meta {
   display: flex;
   align-items: center;
-  margin-top: 8rpx;
+  /* 贴底：同排卡片等高时多出来的空间落在这里，而不是商品名下面 */
+  margin-top: auto;
+  padding-top: 8rpx;
   min-width: 0;
   overflow: hidden;
 }

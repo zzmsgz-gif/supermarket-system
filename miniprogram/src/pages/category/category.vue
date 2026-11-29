@@ -426,6 +426,9 @@ onPullDownRefresh(async () => {
   background: #ffffff;
   border-radius: 16rpx;
   overflow: hidden;
+  /* 列向 flex：同排等高时多余高度压到销量行上方（见 .p-meta 的 margin-top:auto） */
+  display: flex;
+  flex-direction: column;
   margin-bottom: 16rpx;
 }
 .p-cover-wrap {
@@ -505,6 +508,9 @@ onPullDownRefresh(async () => {
   line-height: 88rpx;
 }
 .p-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
   padding: 10rpx 12rpx 14rpx;
 }
 .p-name {
@@ -512,7 +518,8 @@ onPullDownRefresh(async () => {
   font-size: 24rpx;
   color: #111827;
   line-height: 1.35;
-  height: 64rpx;
+  /* 原来固定 height: 64rpx（两行高度），单行商品名下面会空一整行 —— 改自适应 */
+  max-height: 64rpx;
   overflow: hidden;
 }
 /* 价格行：实付价左、「＋」右（对齐 PC .price-line 布局关系）。
@@ -554,7 +561,9 @@ onPullDownRefresh(async () => {
 .p-meta {
   display: flex;
   align-items: center;
-  margin-top: 8rpx;
+  /* 贴底：同排卡片等高时多出来的空间落在这里，而不是商品名下面 */
+  margin-top: auto;
+  padding-top: 8rpx;
   min-width: 0;
   overflow: hidden;
 }
