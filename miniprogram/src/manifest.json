@@ -15,7 +15,7 @@
     "usingComponents": true
   },
   "h5": {
-    "title": "好玛特鲜生",
+    "title": "好玛特鲜生 · 生鲜到家 | HAOMART",
     "router": { "mode": "hash", "base": "/m/" }
   }
 }

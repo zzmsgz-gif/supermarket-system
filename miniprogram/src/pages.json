@@ -3,7 +3,7 @@
     {
       "path": "pages/index/index",
       "style": {
-        "navigationBarTitleText": "超市首页",
+        "navigationBarTitleText": "好玛特鲜生 · 生鲜到家 | HAOMART",
         "navigationStyle": "custom",
         "enablePullDownRefresh": true
       }
