@@ -4,7 +4,16 @@
 zzmsgz 文件管理 —— 挂在 https://haomart.xyz/zzmsgz/ 下的个人文件空间。
 
 跟超市系统完全无关：独立目录 /opt/zzfiles、独立进程（systemd: zzfiles）、
-独立端口 8090（只监听 127.0.0.1，外网由 nginx 反代 + Basic Auth 拦住）。
+独立端口 8090（只监听 127.0.0.1，外网由 nginx 反代进来）。
+
+账号与权限（2026-11-30 起）：
+    以前认证是 nginx 的 auth_basic + htpasswd，那个机制下所有账号权限完全一样，
+    没法分出「管理员」和「只能上传/查看/下载的人」。所以认证挪进本服务：
+        · 账号库 users.json（600，PBKDF2-SHA256 存哈希，不存明文）
+        · 两个角色：admin（全部操作 + 管理账号）/ guest（只能 list/raw/download/upload）
+        · guest 上传时不允许覆盖已有同名文件（避免误删/篡改别人的东西）
+    nginx 那头的 auth_basic 已去掉，只保留反代；认证失败由本服务返回 401 + WWW-Authenticate，
+    浏览器照样弹原生登录框，用起来和以前一样。
 
 为什么用 Python 标准库手写而不用框架：
     服务器上只有 Python 3.6.8、没有 Node，装第三方包要么污染环境要么受网络限制。
@@ -20,6 +29,10 @@ zzmsgz 文件管理 —— 挂在 https://haomart.xyz/zzmsgz/ 下的个人文件
     服务端不用解析 multipart，按 Content-Length 流式落盘，几百 MB 也不吃内存；
     前端 XHR 直接 body=File，还能拿到上传进度。
 """
+import base64
+import binascii
+import hashlib
+import hmac
 import json
 import mimetypes
 import os
@@ -35,6 +48,16 @@ from socketserver import ThreadingMixIn
 ROOT = os.environ.get("ZZFILES_ROOT", "/opt/zzfiles/data")
 PORT = int(os.environ.get("ZZFILES_PORT", "8090"))
 BIND = os.environ.get("ZZFILES_BIND", "127.0.0.1")
+
+# 账号库：跟 server.py 放同一个目录，权限 600（只有 root 能读）
+USERS_FILE = os.environ.get("ZZFILES_USERS") or "/opt/zzfiles/users.json"
+
+# 认证结果内存缓存：每个请求都跑一遍 PBKDF2（~60ms）太亏，且一次页面加载要打 2-3 个接口。
+# 缓存 key 就是 Authorization 里那串 base64，用户增删/改密时整表清空，所以不会出现
+# 「删了账号但旧凭据还能用 5 分钟」这种漏洞。
+AUTH_CACHE_TTL = 300
+_auth_cache = {}
+_users_cache = {"data": None, "mtime": 0}
 
 # 单文件上限（nginx 那头也要放开，见 client_max_body_size）
 MAX_UPLOAD = int(os.environ.get("ZZFILES_MAX_UPLOAD", str(2 * 1024 * 1024 * 1024)))
@@ -54,6 +77,79 @@ INLINE_IMAGE_EXT = set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico"
 INLINE_VIDEO_EXT = set([".mp4", ".webm", ".ogv", ".m4v", ".mov"])
 INLINE_AUDIO_EXT = set([".mp3", ".wav", ".m4a", ".ogg", ".oga", ".flac", ".aac"])
 INLINE_PDF_EXT = set([".pdf"])
+
+
+# ============================ 账号 / 权限 ============================
+
+class Forbidden(Exception):
+    """权限不足 —— 单独一个类型，好让路由把它映射成 403 而不是 400。"""
+
+
+def hash_password(password, salt=None, iterations=60000):
+    """PBKDF2-SHA256。库里只留这个串，明文密码不落盘。"""
+    if salt is None:
+        salt = binascii.hexlify(os.urandom(16)).decode()
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                             salt.encode("utf-8"), iterations)
+    return "pbkdf2_sha256$%d$%s$%s" % (iterations, salt, binascii.hexlify(dk).decode())
+
+
+def verify_password(password, stored):
+    try:
+        algo, iters, salt, digest = (stored or "").split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                                 salt.encode("utf-8"), int(iters))
+        # 定长比较，别用 == （防时序侧信道，虽然这儿不是高价值目标，顺手做对）
+        return hmac.compare_digest(binascii.hexlify(dk).decode(), digest)
+    except Exception:
+        return False
+
+
+def load_users():
+    if not os.path.isfile(USERS_FILE):
+        return {"users": {}}
+    with open(USERS_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not isinstance(data.get("users"), dict):
+        raise ValueError("账号库格式不对: %s" % USERS_FILE)
+    return data
+
+
+def save_users(data):
+    """原子写 + 600。写完清空认证缓存，改密码/删账号立刻生效。"""
+    tmp = USERS_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+    os.replace(tmp, USERS_FILE)
+    try:
+        os.chmod(USERS_FILE, 0o600)
+    except OSError:
+        pass
+    _users_cache["data"] = data
+    try:
+        _users_cache["mtime"] = os.stat(USERS_FILE).st_mtime
+    except OSError:
+        _users_cache["mtime"] = 0
+    _auth_cache.clear()
+
+
+def get_users():
+    """按 mtime 判断要不要重读，这样用命令行改完账号库不用重启服务。"""
+    try:
+        st = os.stat(USERS_FILE)
+    except OSError:
+        return {"users": {}}
+    if _users_cache["data"] is None or st.st_mtime != _users_cache["mtime"]:
+        try:
+            _users_cache["data"] = load_users()
+            _users_cache["mtime"] = st.st_mtime
+        except Exception as e:
+            sys.stderr.write("读账号库失败: %s\n" % e)
+            return {"users": {}}
+    return _users_cache["data"]
 
 
 def safe_path(rel):
@@ -129,22 +225,75 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("请求体过大")
         return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
 
+    # ---------- 认证与鉴权 ----------
+    def _unauth(self):
+        # 带 WWW-Authenticate 浏览器才会弹原生登录框；realm 保持 zzmsgz。
+        self._send(401, "需要登录：请输入用户名和密码", "text/plain; charset=utf-8",
+                   {"WWW-Authenticate": 'Basic realm="zzmsgz"'})
+
+    def _whoami(self):
+        """校验 Basic Auth，返回 (username, role)；不通过则已发出 401 并返回 None。"""
+        hdr = self.headers.get("Authorization") or ""
+        if not hdr.lower().startswith("basic "):
+            self._unauth()
+            return None
+        token = hdr[6:].strip()
+        now = time.time()
+        hit = _auth_cache.get(token)
+        if hit and hit[2] > now:
+            return hit[0], hit[1]
+        try:
+            raw = base64.b64decode(token).decode("utf-8")
+        except Exception:
+            self._unauth()
+            return None
+        name, sep, pw = raw.partition(":")
+        if not sep:
+            self._unauth()
+            return None
+        u = get_users()["users"].get(name)
+        if not u or not verify_password(pw, u.get("hash", "")):
+            self._unauth()
+            return None
+        role = u.get("role") or "guest"
+        _auth_cache[token] = (name, role, now + AUTH_CACHE_TTL)
+        return name, role
+
+    def _need_admin(self, who):
+        if who[1] != "admin":
+            self._err("当前账号没有这个权限（只有管理员可以）", 403)
+            return False
+        return True
+
     # ---------- 路由 ----------
     def do_GET(self):
         q = self._query()
         p = q["__path__"]
+        # 健康检查不鉴权，否则发布脚本/拨测得先备凭据；它不返回任何路径信息。
+        if p == "/api/ping":
+            return self._json({"ok": True, "app": "zzfiles", "time": int(time.time())})
+        who = self._whoami()
+        if not who:
+            return
         try:
             if p in ("/", "/index.html"):
                 return self._send(200, PAGE, "text/html; charset=utf-8")
+            if p == "/api/me":
+                return self._json({"ok": True, "username": who[0], "role": who[1],
+                                   "canManage": who[1] == "admin"})
+            if p == "/api/users":
+                if not self._need_admin(who):
+                    return
+                return self._api_users_list()
             if p == "/api/list":
                 return self._api_list(q.get("path", ""))
             if p == "/api/download":
                 return self._api_file(q.get("path", ""), inline=False)
             if p == "/api/raw":
                 return self._api_file(q.get("path", ""), inline=True)
-            if p == "/api/ping":
-                return self._json({"ok": True, "root": ROOT, "time": int(time.time())})
             return self._err("未知接口", 404)
+        except Forbidden as e:
+            return self._err(str(e), 403)
         except ValueError as e:
             return self._err(str(e), 400)
         except Exception as e:
@@ -154,8 +303,13 @@ class Handler(BaseHTTPRequestHandler):
         q = self._query()
         if q["__path__"] != "/api/upload":
             return self._err("未知接口", 404)
+        who = self._whoami()
+        if not who:
+            return
         try:
-            self._api_upload(q.get("path", ""), q.get("name", ""))
+            self._api_upload(q.get("path", ""), q.get("name", ""), who)
+        except Forbidden as e:
+            return self._err(str(e), 403)
         except ValueError as e:
             return self._err(str(e), 400)
         except Exception as e:
@@ -164,15 +318,39 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         q = self._query()
         p = q["__path__"]
+        who = self._whoami()
+        if not who:
+            return
         try:
             body = self._read_json_body()
+            # 会动别人文件/动账号库的操作，一律只给管理员
             if p == "/api/mkdir":
+                if not self._need_admin(who):
+                    return
                 return self._api_mkdir(body)
             if p == "/api/remove":
+                if not self._need_admin(who):
+                    return
                 return self._api_remove(body)
             if p == "/api/rename":
+                if not self._need_admin(who):
+                    return
                 return self._api_rename(body)
+            if p == "/api/users":
+                if not self._need_admin(who):
+                    return
+                return self._api_user_add(body)
+            if p == "/api/users/password":
+                if not self._need_admin(who):
+                    return
+                return self._api_user_password(body)
+            if p == "/api/users/remove":
+                if not self._need_admin(who):
+                    return
+                return self._api_user_remove(body, who[0])
             return self._err("未知接口", 404)
+        except Forbidden as e:
+            return self._err(str(e), 403)
         except ValueError as e:
             return self._err(str(e), 400)
         except Exception as e:
@@ -204,7 +382,7 @@ class Handler(BaseHTTPRequestHandler):
         rel_clean = (rel or "").replace("\\", "/").strip("/")
         return self._json({"ok": True, "path": rel_clean, "entries": items})
 
-    def _api_upload(self, rel_dir, name):
+    def _api_upload(self, rel_dir, name, who):
         name = (name or "").strip()
         if not name or name in (".", "..") or os.sep in name or "/" in name:
             raise ValueError("文件名不合法")
@@ -218,6 +396,10 @@ class Handler(BaseHTTPRequestHandler):
         if n > MAX_UPLOAD:
             raise ValueError("文件超过上限 %s" % human(MAX_UPLOAD))
         dest = os.path.join(d, name)
+        # 普通账号不许覆盖别人已有的文件 —— 否则「只能上传」等于「能改别人任何东西」。
+        # （上传到同名的 .part-upload 中间态不算覆盖，落盘才算。）
+        if who[1] != "admin" and os.path.exists(dest):
+            raise Forbidden("「%s」已经存在了。普通账号不能覆盖已有文件，请改个名字再传。" % name)
         # 先写临时文件再改名：中途断掉不会留下半个坏文件覆盖掉原文件
         tmp = dest + ".part-upload"
         got = 0
@@ -353,6 +535,66 @@ class Handler(BaseHTTPRequestHandler):
         os.rename(p, dest)
         return self._json({"ok": True, "name": name})
 
+    # ---------- 账号管理（仅管理员） ----------
+    def _api_users_list(self):
+        data = get_users()
+        out = []
+        for name in sorted(data["users"].keys()):
+            u = data["users"][name]
+            out.append({
+                "username": name,
+                "role": u.get("role") or "guest",
+                "created": u.get("created") or "",
+            })
+        return self._json({"ok": True, "users": out})
+
+    def _api_user_add(self, body):
+        name = (body.get("username") or "").strip()
+        pw = body.get("password") or ""
+        if not re.match(r"^[A-Za-z0-9_]{3,20}$", name):
+            raise ValueError("用户名只能用 3-20 位字母、数字、下划线")
+        if len(pw) < 6:
+            raise ValueError("密码至少 6 位")
+        data = get_users()
+        if name in data["users"]:
+            raise ValueError("用户名「%s」已存在" % name)
+        # 新建的账号一律是 guest —— 管理员身份只能靠服务器上的命令行授予，
+        # 免得哪天误点一下就把管理权限发出去了。
+        data["users"][name] = {
+            "hash": hash_password(pw),
+            "role": "guest",
+            "created": time.strftime("%Y-%m-%d %H:%M"),
+        }
+        save_users(data)
+        return self._json({"ok": True, "username": name, "role": "guest"})
+
+    def _api_user_password(self, body):
+        name = (body.get("username") or "").strip()
+        pw = body.get("password") or ""
+        if len(pw) < 6:
+            raise ValueError("密码至少 6 位")
+        data = get_users()
+        u = data["users"].get(name)
+        if not u:
+            raise ValueError("用户不存在")
+        u["hash"] = hash_password(pw)
+        save_users(data)
+        return self._json({"ok": True, "username": name})
+
+    def _api_user_remove(self, body, me):
+        name = (body.get("username") or "").strip()
+        data = get_users()
+        u = data["users"].get(name)
+        if not u:
+            raise ValueError("用户不存在")
+        if name == me:
+            raise Forbidden("不能删除当前登录的账号")
+        if (u.get("role") or "guest") == "admin":
+            raise Forbidden("管理员账号不能从这里删除（要删请在服务器上用命令行处理）")
+        del data["users"][name]
+        save_users(data)
+        return self._json({"ok": True, "username": name})
+
     def log_message(self, fmt, *args):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
@@ -363,11 +605,85 @@ class Threaded(ThreadingMixIn, HTTPServer):
     address_family = socket.AF_INET
 
 
+def cli(argv):
+    """命令行维护账号库（服务器上没有网页后台时的兜底）。
+
+        python3 server.py --list-users
+        printf '密码\\n' | python3 server.py --add-user zzm --admin
+        printf '新密码\\n' | python3 server.py --set-password bob
+        python3 server.py --del-user bob
+
+    密码从 stdin 读，不放命令行参数 —— 免得 ps / shell history 里留明文。
+    """
+    if not argv:
+        return None
+    cmd = argv[0]
+    if cmd == "--list-users":
+        data = load_users()
+        for name in sorted(data["users"].keys()):
+            u = data["users"][name]
+            sys.stdout.write("%-20s %-6s %s\n" % (name, u.get("role") or "guest",
+                                                  u.get("created") or ""))
+        return 0
+    if cmd in ("--add-user", "--set-password"):
+        if len(argv) < 2:
+            sys.stderr.write("用法: %s <用户名> [--admin]\n" % cmd)
+            return 2
+        name = argv[1]
+        if not re.match(r"^[A-Za-z0-9_]{3,20}$", name):
+            sys.stderr.write("用户名只能用 3-20 位字母、数字、下划线\n")
+            return 2
+        pw = sys.stdin.readline().rstrip("\r\n")
+        if len(pw) < 6:
+            sys.stderr.write("密码至少 6 位\n")
+            return 2
+        data = load_users()
+        old = data["users"].get(name) or {}
+        if cmd == "--add-user" and old:
+            sys.stderr.write("用户已存在: %s\n" % name)
+            return 3
+        role = ("admin" if "--admin" in argv else None) or old.get("role") or "guest"
+        data["users"][name] = {
+            "hash": hash_password(pw),
+            "role": role,
+            "created": old.get("created") or time.strftime("%Y-%m-%d %H:%M"),
+        }
+        save_users(data)
+        sys.stderr.write("已写入 %s（角色 %s）\n" % (name, role))
+        return 0
+    if cmd == "--del-user":
+        if len(argv) < 2:
+            return 2
+        data = load_users()
+        if argv[1] not in data["users"]:
+            sys.stderr.write("用户不存在: %s\n" % argv[1])
+            return 3
+        del data["users"][argv[1]]
+        save_users(data)
+        sys.stderr.write("已删除 %s\n" % argv[1])
+        return 0
+    sys.stderr.write("未知参数: %s\n" % cmd)
+    return 2
+
+
 def main():
+    code = cli(sys.argv[1:])
+    if code is not None:
+        sys.exit(code)
     if not os.path.isdir(ROOT):
         os.makedirs(ROOT)
+    # 账号库为空就拒绝启动 —— 宁可不服务，也不能变成「谁都能进」。
+    users = get_users()["users"]
+    if not users:
+        sys.stderr.write("账号库为空或不存在: %s\n" % USERS_FILE)
+        sys.stderr.write("先建一个管理员: printf '密码\\n' | python3 %s --add-user zzm --admin\n"
+                         % sys.argv[0])
+        sys.exit(1)
+    if not any((u.get("role") or "guest") == "admin" for u in users.values()):
+        sys.stderr.write("警告：账号库里没有管理员，账号管理功能不可用\n")
     srv = Threaded((BIND, PORT), Handler)
-    sys.stderr.write("zzfiles listening on %s:%d, root=%s\n" % (BIND, PORT, ROOT))
+    sys.stderr.write("zzfiles listening on %s:%d, root=%s, users=%d\n"
+                     % (BIND, PORT, ROOT, len(users)))
     srv.serve_forever()
 
 
@@ -455,6 +771,26 @@ PAGE = r"""<!DOCTYPE html>
     box-shadow:0 8px 24px rgba(0,0,0,.4);
   }
   .toast.err{border-color:#5c2a2d; color:#ffb4ae}
+  .who{color:var(--muted); font-size:12px; white-space:nowrap}
+  /* 账号管理弹层。同样要显式处理 [hidden]：下面的 display:flex 会盖掉 UA 的 display:none */
+  .modal{position:fixed; inset:0; background:rgba(6,9,12,.82); z-index:60; display:flex;
+    align-items:center; justify-content:center; padding:16px}
+  .modal[hidden]{display:none}
+  .modal-box{background:var(--panel); border:1px solid var(--line); border-radius:12px;
+    width:100%; max-width:540px; max-height:86vh; overflow:auto; padding:16px}
+  .modal-h{display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px}
+  .hint{color:var(--muted); font-size:12px; margin:0 0 12px; line-height:1.65}
+  .uform{display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px}
+  .uform input{flex:1 1 150px; min-width:0; font:inherit; color:var(--ink);
+    background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:8px 10px}
+  .uform input:focus{outline:none; border-color:var(--accent)}
+  .urow{display:flex; align-items:center; gap:8px; padding:8px 0;
+    border-bottom:1px solid rgba(42,51,64,.6)}
+  .urow .un{flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600}
+  .urow .ur{flex:0 0 auto; font-size:12px; color:var(--muted)}
+  .urow button{padding:4px 8px; font-size:12px; border-radius:6px}
+  .umsg{font-size:12px; min-height:18px; margin-top:10px; color:var(--brand)}
+  .umsg.err{color:var(--danger)}
   @media(max-width:560px){
     .meta{display:none}
     .acts button{flex:1}
@@ -466,8 +802,10 @@ PAGE = r"""<!DOCTYPE html>
   <div class="crumb" id="crumb"></div>
   <div class="acts">
     <button id="btnUp" title="上一级">↑ 上级</button>
-    <button id="btnMkdir">＋ 文件夹</button>
+    <button id="btnMkdir" hidden>＋ 文件夹</button>
+    <button id="btnUsers" hidden>账号管理</button>
     <button id="btnUpload" class="primary">上传文件</button>
+    <span class="who" id="who"></span>
     <input type="file" id="fileInput" multiple hidden>
   </div>
 </header>
@@ -481,11 +819,30 @@ PAGE = r"""<!DOCTYPE html>
   <div class="viewer-h"><b id="viewerName"></b><button id="viewerClose">关闭</button></div>
   <div class="viewer-b" id="viewerBody"></div>
 </div>
+<div class="modal" id="usersModal" hidden>
+  <div class="modal-box">
+    <div class="modal-h"><b>账号管理</b><button id="usersClose">关闭</button></div>
+    <p class="hint">
+      新加的账号只有「上传 / 查看 / 下载」三项能力：不能重命名、不能删除、不能新建文件夹、看不到这个面板；
+      上传时也不能覆盖已有的同名文件。要收回权限直接把账号删掉。
+    </p>
+    <div class="uform">
+      <input id="uName" placeholder="用户名（3-20 位字母数字下划线）" autocomplete="off" spellcheck="false">
+      <input id="uPass" type="password" placeholder="密码（至少 6 位）" autocomplete="new-password">
+      <button id="uAdd" class="primary">添加账号</button>
+    </div>
+    <div id="uList"></div>
+    <div class="umsg" id="uMsg"></div>
+  </div>
+</div>
 <script>
 (function(){
   var API = 'api';           // 相对当前目录（/zzmsgz/ 下）
   var cur = '';              // 当前目录，相对根
   var entries = [];
+  // 当前登录身份，由 /api/me 拿到。canManage=false 的人隐藏重命名/删除/新建文件夹/账号管理。
+  // 注意：这里只是「不显示按钮」，真正拦人是服务端 —— 前端藏按钮不等于没权限。
+  var me = {username:'', role:'guest', canManage:false};
 
   var $ = function(id){ return document.getElementById(id); };
   function esc(s){ return String(s).replace(/[&<>"']/g, function(c){
@@ -579,16 +936,19 @@ PAGE = r"""<!DOCTYPE html>
           };
           op.appendChild(bDl);
         }
-        var bRn = document.createElement('button');
-        bRn.textContent = '重命名';
-        bRn.onclick = function(){ doRename(e); };
-        op.appendChild(bRn);
+        // 重命名 / 删除只有管理员能用；普通账号看到的列表是干净的（服务端也会再拦一次）
+        if (me.canManage){
+          var bRn = document.createElement('button');
+          bRn.textContent = '重命名';
+          bRn.onclick = function(){ doRename(e); };
+          op.appendChild(bRn);
 
-        var bRm = document.createElement('button');
-        bRm.className = 'danger';
-        bRm.textContent = '删除';
-        bRm.onclick = function(){ doRemove(e); };
-        op.appendChild(bRm);
+          var bRm = document.createElement('button');
+          bRm.className = 'danger';
+          bRm.textContent = '删除';
+          bRm.onclick = function(){ doRemove(e); };
+          op.appendChild(bRm);
+        }
 
         row.appendChild(op);
         box.appendChild(row);
@@ -745,6 +1105,113 @@ PAGE = r"""<!DOCTYPE html>
     next();
   }
 
+  // ---------- 账号管理（只有管理员看得到这个面板） ----------
+  function umsg(text, isErr){
+    var el = $('uMsg');
+    el.textContent = text || '';
+    el.className = 'umsg' + (isErr ? ' err' : '');
+  }
+
+  function loadUsers(msgAfter){
+    var box = $('uList');
+    box.innerHTML = '<div class="empty">加载中…</div>';
+    fetch(API + '/users', {credentials: 'same-origin'})
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        box.innerHTML = '';
+        if (!d.ok){ return umsg(d.error || '读取失败', true); }
+        var list = d.users || [];
+        for (var i = 0; i < list.length; i++){
+          (function(u){
+            var row = document.createElement('div');
+            row.className = 'urow';
+            var nm = document.createElement('div');
+            nm.className = 'un'; nm.textContent = u.username;
+            var rl = document.createElement('div');
+            rl.className = 'ur';
+            rl.textContent = (u.role === 'admin' ? '管理员' : '普通（只能上传/查看/下载）')
+              + (u.created ? ' · ' + u.created : '');
+            row.appendChild(nm); row.appendChild(rl);
+
+            var bp = document.createElement('button');
+            bp.textContent = '改密码';
+            bp.onclick = function(){ resetPassword(u.username); };
+            row.appendChild(bp);
+
+            if (u.role !== 'admin'){
+              var bd = document.createElement('button');
+              bd.className = 'danger'; bd.textContent = '删除';
+              bd.onclick = function(){ removeUser(u.username); };
+              row.appendChild(bd);
+            }
+            box.appendChild(row);
+          })(list[i]);
+        }
+        // 重绘完再显示提示，否则刚写完的「已添加…」会被这里清空
+        umsg(msgAfter || '');
+      })
+      .catch(function(e){ box.innerHTML = ''; umsg('读取失败：' + e.message, true); });
+  }
+
+  function postJSON(url, body){
+    return fetch(API + url, {
+      method: 'POST', credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    }).then(function(r){ return r.json(); });
+  }
+
+  function addUser(){
+    var name = ($('uName').value || '').trim();
+    var pw = $('uPass').value || '';
+    if (!name || !pw) return umsg('用户名和密码都要填', true);
+    postJSON('/users', {username: name, password: pw}).then(function(d){
+      if (!d.ok) return umsg(d.error || '添加失败', true);
+      $('uName').value = ''; $('uPass').value = '';
+      loadUsers('已添加「' + d.username + '」，把用户名和密码告诉对方即可');
+    }).catch(function(e){ umsg('添加失败：' + e.message, true); });
+  }
+
+  function resetPassword(name){
+    var pw = prompt('给「' + name + '」设置新密码（至少 6 位）：', '');
+    if (pw === null) return;
+    if (!pw) return;
+    postJSON('/users/password', {username: name, password: pw}).then(function(d){
+      if (!d.ok) return umsg(d.error || '修改失败', true);
+      umsg('「' + name + '」的密码已更新');
+    }).catch(function(e){ umsg('修改失败：' + e.message, true); });
+  }
+
+  function removeUser(name){
+    if (!confirm('确定删除账号「' + name + '」？删掉后这个账号立刻不能登录（文件不受影响）。')) return;
+    postJSON('/users/remove', {username: name}).then(function(d){
+      if (!d.ok) return umsg(d.error || '删除失败', true);
+      loadUsers('已删除「' + name + '」，这个账号现在登不上了（文件不受影响）');
+    }).catch(function(e){ umsg('删除失败：' + e.message, true); });
+  }
+
+  function openUsers(){
+    $('usersModal').hidden = false;
+    umsg('');
+    loadUsers();
+  }
+
+  // ---------- 启动：先问「我是谁」，再决定显示哪些按钮 ----------
+  function boot(){
+    fetch(API + '/me', {credentials: 'same-origin'})
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        if (d && d.ok){
+          me = d;
+          $('who').textContent = d.username + (d.canManage ? '（管理员）' : '');
+          $('btnUsers').hidden = !d.canManage;
+          $('btnMkdir').hidden = !d.canManage;
+        }
+      })
+      .catch(function(){})
+      .then(function(){ load(''); });
+  }
+
   // ---------- 事件绑定 ----------
   $('btnUp').onclick = function(){
     if (!cur) return;
@@ -753,6 +1220,10 @@ PAGE = r"""<!DOCTYPE html>
     load(parts.join('/'));
   };
   $('btnMkdir').onclick = mkdir;
+  $('btnUsers').onclick = openUsers;
+  $('uAdd').onclick = addUser;
+  $('usersClose').onclick = function(){ $('usersModal').hidden = true; };
+  $('usersModal').onclick = function(ev){ if (ev.target === this) $('usersModal').hidden = true; };
   $('btnUpload').onclick = function(){ $('fileInput').click(); };
   $('fileInput').onchange = function(){
     uploadFiles(this.files);
@@ -797,7 +1268,7 @@ PAGE = r"""<!DOCTYPE html>
     if (files.length) uploadFiles(files);
   });
 
-  load('');
+  boot();
 })();
 </script>
 </body>

@@ -11,6 +11,21 @@
 - 在线看：图片大图、**PDF 用浏览器内置阅读器**、视频/音频直接播、文本与代码看原文
 - 管理：新建文件夹、重命名、删除（二次确认）、多级目录面包屑
 - 下载：浏览器渲染不了的格式（docx/xlsx/zip…）走下载，会先问一句
+- **账号**：管理员可在网页里加/删子账号、重置密码；子账号只能上传/查看/下载
+
+## 账号与权限
+
+| 角色 | 能做什么 |
+|---|---|
+| `admin`（`zzm`） | 上传、查看、下载、重命名、删除、新建文件夹、管理账号 |
+| `guest`（网页里加的账号） | 上传、查看、下载。**不能**重命名/删除/新建文件夹、**不能覆盖已有同名文件**、看不到账号面板 |
+
+- 认证由服务自己做（HTTP Basic，`users.json` 存 PBKDF2-SHA256 哈希，600 权限，无明文），
+  nginx 只做反代。2026-11-30 之前是 nginx 的 htpasswd —— 那机制下所有账号权限一样，分不出角色。
+- 鉴权在**服务端每个入口**统一做（`_whoami` + `_need_admin`），前端藏按钮只是不碍眼，不是安全边界。
+- 认证结果在内存缓存 5 分钟（省 PBKDF2 开销）；增删账号 / 改密码时整表清空，所以改动立刻生效。
+- 管理员身份只能从服务器命令行授予，网页里加的新账号一律是 `guest`，避免误操作把管理权限发出去。
+- 账号库为空时服务**拒绝启动**（宁可不服务，也不能变成谁都能进）。
 
 ## 部署形态
 
@@ -18,9 +33,10 @@
 |---|---|
 | 代码 | 服务器 `/opt/zzfiles/server.py`（本文件同步过去） |
 | 数据 | `/opt/zzfiles/data`（**不**进 git） |
+| 账号库 | `/opt/zzfiles/users.json`（600，**不**进 git） |
 | 进程 | systemd `zzfiles`，监听 `127.0.0.1:8090`（外网只能经 nginx 进来） |
-| 反代 | nginx `location /zzmsgz/`，Basic Auth + `client_max_body_size 2048m` + `proxy_request_buffering off` |
-| 凭据 | `/opt/zzfiles/CREDENTIALS.txt`（600），用户名 `zzm` |
+| 反代 | nginx `location /zzmsgz/`，`client_max_body_size 2048m` + `proxy_request_buffering off`（**无** auth_basic） |
+| 凭据 | `/opt/zzfiles/CREDENTIALS.txt`（600），管理员 `zzm` |
 | 日志 | `/var/log/zzfiles.log` |
 
 运行时是服务器的 **Python 3.6.8 标准库**，零第三方依赖（服务器没有 Node，装包受限）。
@@ -33,29 +49,41 @@
 bash deploy/aliyun/publish-zzfiles.sh
 ```
 
-流程：传到 `server.py.new` → **用服务器 Python 3.6 语法检查** → 备份旧版 → 切换 → 重启 →
+流程：传到 `server.py.new` → **用服务器 Python 3.6 语法检查** → 备份旧版 → 切换 →
+**首次发布时用 `CREDENTIALS.txt` 里的密码建管理员账号**（已存在则不动）→ 重启 →
 `is-active` 不通过就自动回滚 → 打 `/api/ping` 验证。
 
 ## 本地起一个测试实例
 
 ```bash
-mkdir -p /tmp/zzdata
-ZZFILES_ROOT=/tmp/zzdata ZZFILES_PORT=8091 python3 deploy/zzfiles/server.py
-# 浏览器开 http://127.0.0.1:8091/（本地没有 nginx 认证）
+T=$(mktemp -d)
+export ZZFILES_USERS=$T/users.json ZZFILES_ROOT=$T/data ZZFILES_PORT=8091
+mkdir -p "$T/data"
+printf 'adminpass\n' | python3 deploy/zzfiles/server.py --add-user zzm --admin
+printf 'guestpass\n' | python3 deploy/zzfiles/server.py --add-user bob
+python3 deploy/zzfiles/server.py
+# 浏览器开 http://127.0.0.1:8091/ ，用 zzm/adminpass 或 bob/guestpass
 ```
 
-## 改访问密码
+## 改密码 / 加管理账号（服务器命令行）
 
-nginx 的 htpasswd 是**每次请求实时读**的，改完不用 reload：
+网页右上「账号管理」能加子账号、给任何账号重置密码。要改**管理员**密码，或直接建一个管理员：
 
 ```bash
-echo "zzm:$(openssl passwd -apr1 '新密码')" > /etc/nginx/.zzmsgz_htpasswd
-chown root:nginx /etc/nginx/.zzmsgz_htpasswd && chmod 640 /etc/nginx/.zzmsgz_htpasswd
+cd /opt/zzfiles
+printf '新密码\n' | python3 server.py --set-password zzm
+printf '新密码\n' | python3 server.py --add-user someone --admin
+python3 server.py --list-users
+python3 server.py --del-user someone
 ```
 
-⚠️ **权限必须是 `root:nginx` + `640`**。设成 `600 root` 时 nginx worker（用户 `nginx`）
-打不开这个文件，表现是访问该路径返回 **500 而不是 403**，error.log 里写
-`open() failed (13: Permission denied)` —— 这个坑踩过。
+密码从 stdin 读、不走命令行参数（别让 `ps` / history 里留明文）。改完不用重启服务 ——
+服务按 `users.json` 的 mtime 自动重读。
+
+> 历史遗留：`/etc/nginx/.zzmsgz_htpasswd` 是认证挪进服务之前用的，现在 nginx 已不引用它。
+> 留着是为了万一要回滚 nginx 配置时报错更少；想清掉可以直接删。
+> 注意它的权限曾必须是 `root:nginx 640`（设成 `600 root` 时 nginx worker 打不开，
+> 表现是 **500 而不是 403**，error.log 写 `open() failed (13: Permission denied)`）。
 
 ## 设计上的几个决定
 
@@ -68,11 +96,15 @@ chown root:nginx /etc/nginx/.zzmsgz_htpasswd && chmod 640 /etc/nginx/.zzmsgz_htp
   会在本站同源执行（那就能调接口删文件）。放进 `<img>` 不跑脚本，但直接打开会。
 - **路径双重校验**（`normpath` + `realpath` 前缀比对）挡 `..` 和符号链接逃逸；
   根目录不可删除、不可重命名。
+- **guest 上传不许覆盖同名文件**：不然「只能上传」等于「能改别人任何东西」——
+  发现自己传错了或想更新文件，先改个名字，或者让管理员删掉旧的。
+- **认证缓存在内存 5 分钟，但任何账号变更都会清空整表**：不会出现「删了账号、旧凭据还能用一阵」。
 
 ## 已知限制
 
 - **docx / xlsx / pptx 不能在线预览**，只能下载。要做在线预览得引入转换工具链
   （LibreOffice 之类），服务器资源不够且会拖慢，没做。
-- 无搜索、无分片上传、无断点续传、单用户（靠 nginx 一层密码）。
+- 没有搜索、没有分片上传/断点续传；所有人共用同一个目录树（不分个人空间）。
+- 子账号的「上传」可以落在任何子目录里，只是不能覆盖、不能删改。
 - 无头浏览器（headless Chrome）没有内置 PDF 阅读器，会把 PDF 响应吞成 **204 空响应**；
   用无头浏览器验证 PDF 会误判成"页面白屏/接口坏了"，得用带界面的浏览器或只验 HTTP 头。

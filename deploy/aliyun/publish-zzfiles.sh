@@ -32,12 +32,29 @@ if ! ssh "$SERVER" "python3 -c 'import py_compile; py_compile.compile(\"$REMOTE_
   exit 1
 fi
 
-echo "==> 备份旧版 → 切换 → 重启"
+echo "==> 备份旧版 → 切换 → 确保账号库 → 重启"
 ssh "$SERVER" bash -s <<REMOTE
 set -e
 cd $REMOTE_DIR
 cp -a server.py "server.py.bak.\$(date +%Y%m%d%H%M%S)"
 mv server.py.new server.py
+
+# 账号库只在第一次发布时创建：zzm / CREDENTIALS.txt 里那个密码，角色 admin。
+# 密码从服务器上的文件读，绝不写进仓库；之后要加账号走网页里的「账号管理」。
+if [ -f users.json ]; then
+  echo "   users.json 已存在，保持不动"
+else
+  PW=\$(awk -F'密码: ' '/密码:/{print \$2}' CREDENTIALS.txt 2>/dev/null | tr -d ' \r')
+  if [ -z "\$PW" ]; then
+    echo "!! 找不到初始管理员密码（\$REMOTE_DIR/CREDENTIALS.txt），无法初始化账号库"
+    echo "!! 手动建：printf '密码\\n' | python3 server.py --add-user zzm --admin"
+    exit 1
+  fi
+  printf '%s\n' "\$PW" | python3 server.py --add-user zzm --admin
+  chmod 600 users.json
+  echo "   已创建账号库并写入管理员 zzm"
+fi
+
 systemctl restart $SERVICE
 sleep 2
 if ! systemctl is-active --quiet $SERVICE; then
@@ -52,6 +69,7 @@ if ! systemctl is-active --quiet $SERVICE; then
   exit 1
 fi
 echo "   服务状态：\$(systemctl is-active $SERVICE)"
+echo "   账号：\$(python3 server.py --list-users | awk '{printf "%s(%s) ", \$1, \$2}')"
 REMOTE
 
 echo "==> 健康检查"
