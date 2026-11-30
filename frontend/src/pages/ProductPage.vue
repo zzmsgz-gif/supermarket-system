@@ -268,6 +268,8 @@ export default {
           id: d.flashSaleId,
           productId: d.id,
           flashPrice: Number(d.flashPrice || 0),
+          // 基准价（原售价）：与 /flash-sales 列表的 price 同义，供 flashBasePrice 统一取用
+          basePrice: Number(d.originalPrice || 0),
           endTime: d.flashEndTime,
           perUserLimit: Number(d.flashPerUserLimit || 0),
           // 详情接口不带名额/销量，留 null（模板里都按 != null 判断，不会显示假数据）
@@ -373,33 +375,43 @@ export default {
       const srcId = flashSale.value && flashSale.value.sourceProductId;
       if (srcId && typeof appCtx.openProductDetail === 'function') appCtx.openProductDetail({ id: srcId });
     }
-    // 秒杀价：**以详情接口透出的 flashSaleId/flashPrice 为准**。
+    // 秒杀价的「基准价」= 打折前的原售价，用于折算出规格价上的秒杀价、也用于划线价。
+    // 三个来源按优先级：规格价（走规格时）/ 场次对象自带的基准 / 详情的 originalPrice。
+    // 场次的基准价字段名不一样：/flash-sales 列表里叫 price，详情兜底对象里叫 basePrice。
+    const flashBasePrice = computed(() => {
+      const sale = flashSale.value;
+      const d = appCtx.productDetail.data;
+      return Number(
+        (sale && (sale.basePrice || sale.price)) || (d && d.originalPrice) || 0
+      );
+    });
+    // 秒杀价：**以 flashSale 为准**（详情接口透出的 flashSaleId/flashPrice 优先，
+    // 拿不到时用全局秒杀列表兜底 —— 名额抢完或详情命中旧缓存时后端可能不再透出 flashSaleId，
+    // 那时不能掉进会员折扣分支，否则「秒杀商品」会挂上金卡 9.5 折）。
     // 后端 applyRunningFlashPrice 已经把 price 换成秒杀价、originalPrice 换成原售价，
     // 所以前端不需要、也不能再拿「秒杀价 vs 售价/会员价的较低者」去判高低 ——
     // 那个比较在 price 已被换成秒杀价之后退化成 `139 < 139`，永远 false，秒杀永远不生效。
     // 走规格时按折扣率套到规格价上（规格价 × 秒杀价/原售价），与后端 FlashSale.flashPriceFor 一致。
     const flashPrice = computed(() => {
-      const d = appCtx.productDetail.data;
-      if (!d || !d.flashSaleId) return 0;
-      const fp = Number(d.flashPrice || 0) || Number(d.price || 0);
+      const sale = flashSale.value;
+      const fp = Number((sale && sale.flashPrice) || 0);
       if (!(fp > 0)) return 0;
       const skuRaw = appCtx.selectedSkuPrice?.value;
       if (skuRaw != null) {
         const raw = Number(skuRaw);
-        const base = Number(d.originalPrice || 0);
+        const base = flashBasePrice.value;
         if (raw > 0 && base > 0) return Math.round((raw * fp / base) * 100) / 100;
         return raw;
       }
       return fp;
     });
     // 命中秒杀时的「对照原价」（划线价）：必须是打折前的基准价。
-    // 走规格用规格原价，否则用后端给的 originalPrice（原售价）。
+    // 走规格用规格价本身（它已是原价口径），否则用原售价。
     // ⚠️ 不能用 data.price —— 它现在就是秒杀价，划线会和主价一模一样。
     const flashOrigin = computed(() => {
       if (!flashPrice.value) return 0;
-      const d = appCtx.productDetail.data;
       const skuRaw = appCtx.selectedSkuPrice?.value;
-      const base = skuRaw != null ? Number(skuRaw) : Number(d?.originalPrice || 0);
+      const base = skuRaw != null ? Number(skuRaw) : flashBasePrice.value;
       return base > flashPrice.value ? base : 0;
     });
     // 会员价：仅在低于售价时展示；秒杀更低时不展示，避免两个价签互相打架。
