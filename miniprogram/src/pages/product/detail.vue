@@ -349,11 +349,34 @@ const selectedSku = computed(() => {
   }) || null
 })
 
+// 秒杀生效标记。后端在命中进行中的场次时会把 price 换成秒杀价、originalPrice 换成
+// 「原售价」，并透出 flashSaleId / flashPrice。
+// ⚠️ 秒杀商品**没有会员价这一说**（与 PC ProductPage 的 `!flashPrice &&` 同口径）：
+// 价格只有两个 —— 秒杀价（主价）+ 原售价（划线）。秒杀价已经是最低价，再叠等级折扣
+// 会出现「详情 13.62 / 购物车 13.90」两个价，用户一核对就是 bug（2026-11-30 反馈）。
+const isFlash = computed(() => !!(product.value && product.value.flashSaleId))
+
 const displayPrice = computed(() => {
-  if (selectedSku.value && selectedSku.value.price != null) return selectedSku.value.price
+  if (selectedSku.value && selectedSku.value.price != null) {
+    const raw = Number(selectedSku.value.price)
+    // 秒杀生效时规格价也要按折扣率套下来（与 PC 的 flashPrice、后端 FlashSale.flashPriceFor
+    // 同一口径：规格价 × 秒杀价/基准价）。不套就会出现「选了规格价反而比秒杀价贵」。
+    if (isFlash.value) {
+      const base = Number(product.value.originalPrice || 0) // 后端把 originalPrice 设成了原售价
+      const fp = Number(product.value.flashPrice || 0)
+      if (base > 0 && fp > 0) return Math.round((raw * fp / base) * 100) / 100
+    }
+    return selectedSku.value.price
+  }
   return product.value?.price
 })
 const displayOriginal = computed(() => {
+  if (isFlash.value) {
+    // 秒杀：划线价必须是「打折前的基准价」。走规格用规格原价，否则用后端给的原售价
+    // （不能用商品自带的 originalPrice/吊牌价 —— 那是市场价，拿它划会让「省多少」虚高）
+    if (selectedSku.value && selectedSku.value.price != null) return selectedSku.value.price
+    return product.value?.originalPrice
+  }
   if (selectedSku.value && selectedSku.value.originalPrice != null) return selectedSku.value.originalPrice
   return product.value?.originalPrice
 })
@@ -367,7 +390,8 @@ const showOriginal = computed(
   () => displayOriginal.value != null && Number(displayOriginal.value) > Number(displayPrice.value || 0)
 )
 // 会员实付价（与首页卡片 / PC 同口径）：基于当前 SKU 价取 min(专属会员价, 等级折扣)
-const priceView = computed(() => memberView(product.value, displayPrice.value))
+// ⚠️ 秒杀生效时一律为 null —— 秒杀不叠会员价，主价直接就是秒杀价
+const priceView = computed(() => (isFlash.value ? null : memberView(product.value, displayPrice.value)))
 const effectivePrice = computed(() => (priceView.value ? priceView.value.price : displayPrice.value))
 // 有会员折扣时划线价取「售价」，让「省了多少」跟实际下单口径一致；否则用原促销原价
 const effectiveOriginal = computed(() => (priceView.value ? displayPrice.value : displayOriginal.value))
@@ -385,7 +409,9 @@ const discountSave = computed(() => {
 })
 
 // 会员价：只有真正低于当前售价才展示（给游客/普通用户的升级引导）
+// 秒杀时不展示 —— 秒杀价已经比会员价低，挂「会员价 ¥X」只会让人以为还能更便宜
 const showMemberPrice = computed(() => {
+  if (isFlash.value) return false
   const m = Number(product.value?.memberPrice || 0)
   const p = Number(displayPrice.value || 0)
   return m > 0 && m < p

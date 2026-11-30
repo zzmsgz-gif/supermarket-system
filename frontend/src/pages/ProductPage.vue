@@ -50,7 +50,7 @@
                 <strong>{{ money(flashPrice || detailPrice) }}</strong>
                 <template v-if="flashPrice">
                   <span class="detail-origin">原价 {{ money(flashOrigin) }}</span>
-                  <span class="detail-flash">限时秒杀 · {{ flashDeadlineText(flashSale) }}<template v-if="Number(flashSale.perUserLimit) > 0"> · 每人限购 {{ flashSale.perUserLimit }} 件</template><template v-if="flashSale.remainingQuota <= 10"> · 仅剩 {{ flashSale.remainingQuota }} 件</template></span>
+                  <span class="detail-flash">限时秒杀 · {{ flashDeadlineText(flashSale) }}<template v-if="Number(flashSale.perUserLimit) > 0"> · 每人限购 {{ flashSale.perUserLimit }} 件</template><template v-if="flashSale.remainingQuota != null && flashSale.remainingQuota <= 10"> · 仅剩 {{ flashSale.remainingQuota }} 件</template></span>
                   <!-- 「省¥X」胶囊已按 2026-10-13 用户要求从详情页移除；秒杀让利只在
                        购物车/结算行以「省 ¥X」表达（基准=实际售价−秒杀应付价，见 CartItemResponse）。 -->
                 </template>
@@ -95,8 +95,10 @@
                      此后基本没人再改它。于是卖出去一件也仍显示 0（2026-10-07 用户实测发现，
                      牛奶秒杀 1 件、销量 0）。对普通商品 sales 才是对的，所以按是否秒杀分流。 -->
                 <div>
-                  <dt>{{ flashSale ? '已抢' : '累计销量' }}</dt>
-                  <dd>{{ flashSale ? (flashSale.soldQuota ?? 0) : (productDetail.data.sales ?? 0) }} {{ formatUnit(productDetail.data.unit) }}</dd>
+                  <!-- soldQuota 来自秒杀列表；直接进详情页时列表没加载（走的详情兜底），
+                       这时退回商品累计销量，不要凭空显示「已抢 0 件」 -->
+                  <dt>{{ (flashSale && flashSale.soldQuota != null) ? '已抢' : '累计销量' }}</dt>
+                  <dd>{{ (flashSale && flashSale.soldQuota != null) ? flashSale.soldQuota : (productDetail.data.sales ?? 0) }} {{ formatUnit(productDetail.data.unit) }}</dd>
                 </div>
                 <div><dt>所属分类</dt><dd>{{ categoryName(productDetail.data.categoryId) }}</dd></div>
                 <div><dt>商品编号</dt><dd>{{ productDetail.data.sku }}</dd></div>
@@ -252,11 +254,32 @@ export default {
       const act = typeof appCtx.productActivityTag === 'function' ? appCtx.productActivityTag(data) : '';
       return act ? [act, ...tags].slice(0, 5) : tags;
     });
-    // 限时秒杀：从 appCtx 已加载的秒杀列表按 productId 匹配（无需商品接口透出秒杀价）
+    // 限时秒杀：优先用 appCtx 已加载的秒杀列表（有 soldQuota / remainingQuota 等展示字段），
+    // **列表为空时用详情接口透出的秒杀元信息兜底**。
+    // ⚠️ 这个兜底是必须的：flashSales 靠首页/秒杀页加载，直接打开或刷新详情页时它是空的，
+    // 之前就会一路掉进会员价分支 —— 秒杀价再打 9.8 折、划线价变成秒杀价本身（2026-11-30 反馈）。
     const flashSale = computed(() => {
+      const d = appCtx.productDetail.data;
       const list = (appCtx.flashSales && appCtx.flashSales.value) || [];
-      return list.find((f) => Number(f.productId) === Number(appCtx.productDetail.data?.id)
-        && f.state === 'RUNNING') || null;
+      const fromList = list.find((f) => Number(f.productId) === Number(d?.id) && f.state === 'RUNNING');
+      if (fromList) return fromList;
+      if (d && d.flashSaleId) {
+        return {
+          id: d.flashSaleId,
+          productId: d.id,
+          flashPrice: Number(d.flashPrice || 0),
+          endTime: d.flashEndTime,
+          perUserLimit: Number(d.flashPerUserLimit || 0),
+          // 详情接口不带名额/销量，留 null（模板里都按 != null 判断，不会显示假数据）
+          remainingQuota: null,
+          myRemainingQuota: null,
+          soldQuota: null,
+          sourceProductId: null,
+          state: 'RUNNING',
+          fromDetail: true,
+        };
+      }
+      return null;
     });
     // 这件秒杀品此刻是否已经完全买不了。两种「买不到」都要拦住，否则用户点下去才被后端 409 拦：
     //   ① 我买满了 —— myRemainingQuota === 0（每人限购已用尽，含未付款订单占用的名额）
@@ -350,26 +373,34 @@ export default {
       const srcId = flashSale.value && flashSale.value.sourceProductId;
       if (srcId && typeof appCtx.openProductDetail === 'function') appCtx.openProductDetail({ id: srcId });
     }
-    // 秒杀价：低于「售价与会员价的较低者」才算数（与后端取 min() 的口径一致）
-    // 走规格价时按折扣率套到规格价上：规格价 × (基准秒杀价 / 基准价)，与后端 flashPriceFor 一致
+    // 秒杀价：**以详情接口透出的 flashSaleId/flashPrice 为准**。
+    // 后端 applyRunningFlashPrice 已经把 price 换成秒杀价、originalPrice 换成原售价，
+    // 所以前端不需要、也不能再拿「秒杀价 vs 售价/会员价的较低者」去判高低 ——
+    // 那个比较在 price 已被换成秒杀价之后退化成 `139 < 139`，永远 false，秒杀永远不生效。
+    // 走规格时按折扣率套到规格价上（规格价 × 秒杀价/原售价），与后端 FlashSale.flashPriceFor 一致。
     const flashPrice = computed(() => {
-      const fp = Number((flashSale.value && flashSale.value.flashPrice) || 0);
-      const basePrice = Number(appCtx.productDetail.data?.price ?? 0);
-      const effectivePrice = Number(appCtx.effectiveDetailPrice?.value ?? basePrice);
-      const usingSkuPrice = appCtx.selectedSkuPrice?.value != null;
-      const skuFlash = usingSkuPrice && basePrice > 0
-        ? Math.round((effectivePrice * fp / basePrice) * 100) / 100 : fp;
-      const mp = Number(appCtx.productDetail.data?.memberPrice || 0);
-      // 会员价不与规格价叠加：走规格价时 floor 就是规格价，否则取 min(售价, 会员价)
-      const floor = usingSkuPrice ? effectivePrice : (mp > 0 && mp < effectivePrice ? mp : effectivePrice);
-      return skuFlash > 0 && skuFlash < floor ? skuFlash : 0;
+      const d = appCtx.productDetail.data;
+      if (!d || !d.flashSaleId) return 0;
+      const fp = Number(d.flashPrice || 0) || Number(d.price || 0);
+      if (!(fp > 0)) return 0;
+      const skuRaw = appCtx.selectedSkuPrice?.value;
+      if (skuRaw != null) {
+        const raw = Number(skuRaw);
+        const base = Number(d.originalPrice || 0);
+        if (raw > 0 && base > 0) return Math.round((raw * fp / base) * 100) / 100;
+        return raw;
+      }
+      return fp;
     });
-    // 命中秒杀时的「对照原价」（划线价）：打折前的价 —— 走了规格价就是规格价，否则商品基准价
+    // 命中秒杀时的「对照原价」（划线价）：必须是打折前的基准价。
+    // 走规格用规格原价，否则用后端给的 originalPrice（原售价）。
+    // ⚠️ 不能用 data.price —— 它现在就是秒杀价，划线会和主价一模一样。
     const flashOrigin = computed(() => {
       if (!flashPrice.value) return 0;
-      return appCtx.selectedSkuPrice?.value != null
-        ? Number(appCtx.effectiveDetailPrice?.value ?? appCtx.productDetail.data?.price ?? 0)
-        : Number(appCtx.productDetail.data?.price ?? 0);
+      const d = appCtx.productDetail.data;
+      const skuRaw = appCtx.selectedSkuPrice?.value;
+      const base = skuRaw != null ? Number(skuRaw) : Number(d?.originalPrice || 0);
+      return base > flashPrice.value ? base : 0;
     });
     // 会员价：仅在低于售价时展示；秒杀更低时不展示，避免两个价签互相打架。
     // 选了「单独定价的规格」时按后端口径不叠加会员价（规格价优先）。
@@ -386,7 +417,9 @@ export default {
       : false));
     // 登录会员的实付价视图（与后端 unitPriceFor 同口径）：作用于「已选单价」(规格价或基础价)，
     // 默认规格也照常享会员折扣，保证 详情→购物车 价格一致。
+    // ⚠️ 秒杀生效时一律 null —— 秒杀商品没有会员价这一说，秒杀价已是最低价。
     const memberView = computed(() => {
+      if (flashPrice.value) return null;
       const unit = Number(appCtx.selectedSkuPrice?.value ?? appCtx.productDetail.data?.price ?? 0);
       const mp = Number(appCtx.productDetail.data?.memberPrice ?? 0);
       // 【单一基准 = 售价】不再传吊牌价：会员视图的对照价就是当前单价（售价/规格价）
@@ -394,6 +427,7 @@ export default {
     });
     // 当前生效单价（含规格价/会员价）：供主价与折扣率计算对照
     const detailPrice = computed(() => {
+      if (flashPrice.value) return flashPrice.value;   // 秒杀价优先，绝不叠会员折扣
       if (memberView.value) return memberView.value.price;
       return Number(appCtx.effectiveDetailPrice?.value ?? appCtx.productDetail.data?.price ?? 0);
     });
