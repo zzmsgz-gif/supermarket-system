@@ -28,8 +28,11 @@
       <view class="flash-row" v-if="product.flashSaleId">
         <text class="flash-badge">限时秒杀</text>
         <text class="flash-tip" v-if="product.flashPerUserLimit > 0">每人限 {{ product.flashPerUserLimit }} 件</text>
+        <text class="flash-tip" v-if="flashSale && flashSale.myBoughtQuantity > 0">你已买 {{ flashSale.myBoughtQuantity }} 件</text>
         <text class="flash-tip">秒杀商品不参与满减与优惠券</text>
       </view>
+      <!-- 买满 / 抢完的说明：按钮已禁用，这里讲清为什么，别让用户以为是卡了 -->
+      <view class="flash-block" v-if="flashBlockHint">{{ flashBlockHint }}</view>
       <view class="price-row">
         <text class="p-now"><text class="p-yen">¥</text>{{ effectivePrice }}</text>
         <text class="p-origin" v-if="showEffectiveOriginal">¥{{ effectiveOriginal }}</text>
@@ -232,16 +235,17 @@
         <text class="bar-ico">🛒</text>
         <text class="bar-txt">购物车</text>
       </view>
-      <button class="bar-btn cart" :disabled="soldOut" @click="add">加入购物车</button>
-      <button class="bar-btn buy" :disabled="soldOut" @click="buyNow">{{ soldOut ? '已售罄' : '立即购买' }}</button>
+      <button class="bar-btn cart" :disabled="buyBlocked" @click="add">加入购物车</button>
+      <button class="bar-btn buy" :disabled="buyBlocked" @click="buyNow">{{ buyBlockText }}</button>
     </view>
   </view>
 </template>
 
 <script setup>
 import { ref, reactive, computed } from 'vue'
-import { onLoad } from '@dcloudio/uni-app'
+import { onLoad, onShow } from '@dcloudio/uni-app'
 import { getProduct, listProducts } from '@/api/product'
+import { listFlashSalesMine } from '@/api/flashSale'
 import { listActiveActivities } from '@/api/activity'
 import { productActivityTag } from '@/utils/activity'
 import { addToCart } from '@/api/cart'
@@ -279,7 +283,74 @@ const stockTight = computed(() => {
   const s = product.value?.stock || 0
   return s > 0 && s <= 20
 })
-const maxQty = computed(() => Math.max(1, product.value?.stock || 1))
+// 数量上限：库存 与 秒杀剩余可买名额 取小（秒杀每场每人限购）
+const maxQty = computed(() => {
+  const stock = Math.max(1, product.value?.stock || 1)
+  const left = myRemainingQuota.value
+  return left != null && left > 0 ? Math.min(stock, left) : stock
+})
+
+// ===== 秒杀：我还能买几件 =====
+// 商品详情接口只透出 flashSaleId / flashPrice / flashPerUserLimit，
+// 「我已经买了几件、还剩几件」只有 /flash-sales 带登录态时才返回（myBoughtQuantity / myRemainingQuota）。
+// 所以进页面后单独拉一次场次列表，按 productId 找到本场。
+// ⚠️ 拉不到（未登录 / 接口挂了）时一律当「不限购」处理，绝不能误判成买满把按钮禁掉。
+const flashSale = ref(null)
+const myRemainingQuota = computed(() => {
+  const s = flashSale.value
+  if (!s || s.myRemainingQuota == null) return null
+  return Number(s.myRemainingQuota)
+})
+// 每人限购已用尽（含未付款订单占用的名额）
+const flashBoughtFull = computed(() => myRemainingQuota.value != null && myRemainingQuota.value <= 0)
+// 整场名额抢完（与限购无关）
+const flashQuotaGone = computed(() => {
+  const s = flashSale.value
+  return !!s && s.remainingQuota != null && Number(s.remainingQuota) <= 0
+})
+// 按钮是否禁用：库存售罄 / 我买满了 / 全场抢完
+const buyBlocked = computed(() => soldOut.value || flashBoughtFull.value || flashQuotaGone.value)
+const buyBlockText = computed(() => {
+  if (flashBoughtFull.value) return '已买满'
+  if (flashQuotaGone.value) return '已抢完'
+  if (soldOut.value) return '已售罄'
+  return '立即购买'
+})
+// 被拦的原因（底部按钮上方那行说明；普通售罄不显示，那是另一种事）
+const flashBlockHint = computed(() => {
+  if (!product.value?.flashSaleId) return ''
+  if (flashBoughtFull.value) {
+    const limit = Number(product.value.flashPerUserLimit || 0)
+    const bought = Number((flashSale.value && flashSale.value.myBoughtQuantity) || 0)
+    const n = bought > 0 ? bought : limit
+    return limit > 0
+      ? `该秒杀商品你已买满 ${n} 件（每人限购 ${limit} 件），已不可再购买`
+      : '该秒杀商品你已达到限购上限，已不可再购买'
+  }
+  if (flashQuotaGone.value) return '这场秒杀的名额已经抢完了'
+  return ''
+})
+
+async function loadFlashQuota() {
+  if (!product.value || !product.value.flashSaleId) {
+    flashSale.value = null
+    return
+  }
+  try {
+    const list = await listFlashSalesMine()
+    // 与 PC / 商品卡同一口径：只认进行中（state === 'RUNNING'）的场次
+    const hit = (list || []).find(
+      (f) => Number(f.productId) === Number(product.value.id) && f.state === 'RUNNING'
+    )
+    flashSale.value = hit || null
+    // 数量已经超过我能买的（比如上次留了 2，回来只剩 1）就压下来
+    if (myRemainingQuota.value != null && quantity.value > maxQty.value) {
+      quantity.value = maxQty.value
+    }
+  } catch (e) {
+    flashSale.value = null   // 拿不到就按不限购处理，不误禁
+  }
+}
 
 // —— 主图：优先多图（images），没有就用封面单图 ——
 const galleryImages = computed(() => {
@@ -568,15 +639,22 @@ onLoad(async (opts) => {
   loadReviews()
   loadRatingSummary()
   loadRecommends()
+  loadFlashQuota()        // 我在这场秒杀里还能买几件（决定按钮是否禁用）
   listActiveActivities()
     .then((list) => { activities.value = list || [] })
     .catch(() => { activities.value = [] })
 })
 
+// 从结算页 / 加购后回到详情页时名额会变（下单即占名额），重新拉一次；
+// 这样「刚下单 2 件再返回」按钮立刻变成「已买满」，不用退出重进。
+onShow(() => {
+  if (product.value && product.value.flashSaleId) loadFlashQuota()
+})
+
 async function add() {
   if (!requireLogin('加入购物车')) return
-  if (soldOut.value) {
-    uni.showToast({ title: '这件已售罄', icon: 'none' })
+  if (buyBlocked.value) {
+    uni.showToast({ title: flashBlockHint.value || '这件已售罄', icon: 'none' })
     return
   }
   try {
@@ -591,8 +669,8 @@ async function add() {
 
 function buyNow() {
   if (!requireLogin('立即购买')) return
-  if (soldOut.value) {
-    uni.showToast({ title: '这件已售罄', icon: 'none' })
+  if (buyBlocked.value) {
+    uni.showToast({ title: flashBlockHint.value || '这件已售罄', icon: 'none' })
     return
   }
   const url =
@@ -725,6 +803,17 @@ function buyNow() {
 .flash-tip {
   font-size: 21rpx;
   color: #B4746A;
+}
+/* 买满 / 抢完的说明：与 PC 详情页那条虚线框同语义（按钮已禁用，这里解释原因） */
+.flash-block {
+  margin-bottom: 12rpx;
+  padding: 10rpx 14rpx;
+  border-radius: 10rpx;
+  background: #FFF6EC;
+  border: 1rpx dashed #F0C4A8;
+  color: #C0392B;
+  font-size: 21rpx;
+  line-height: 1.5;
 }
 .price-row {
   display: flex;
