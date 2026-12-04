@@ -8,10 +8,27 @@
 ## 现在有什么
 
 - 上传：按钮多选 / 拖拽 / **Ctrl+V 直接粘截图**（自动带时间戳文件名），带进度条、多文件串行
-- 在线看：图片大图、**PDF 用浏览器内置阅读器**、视频/音频直接播、文本与代码看原文
+- 在线看：图片大图、**PDF 服务器逐页渲图**（手机也能看）、视频/音频直接播、文本与代码看原文
 - 管理：新建文件夹、重命名、删除（二次确认）、多级目录面包屑
 - 下载：浏览器渲染不了的格式（docx/xlsx/zip…）走下载，会先问一句
 - **账号**：管理员可在网页里加/删子账号、重置密码；子账号只能上传/查看/下载
+
+## PDF 预览为什么不是「浏览器直接打开」
+
+手机浏览器（微信内置 WebView、Android Chrome）**不支持在 iframe 里内联渲染 PDF**，
+点开就是一片白 —— 2026-12-04 用户反馈「PDF 打开是白的」就是这个。桌面 Chrome/Edge 内置阅读器
+能用，但两端行为不一致，所以统一改成：
+
+1. `GET /api/pdf/meta?path=…` → 用 `pdfinfo` 取页数与页面尺寸
+2. `GET /api/pdf/page?path=…&page=N&w=1200` → 用 `pdftoppm` 把该页渲成 JPEG（`-scale-to-x` 按宽度缩，
+   别用 `-scale-to` 的按长边缩，否则竖版页面宽度不够、桌面端发虚）
+3. 前端把这些图排成连续长图，`IntersectionObserver` **接近视口才取图**（221 页的书全量拉就是几十 MB）
+
+渲染结果缓存在 `/opt/zzfiles/.cache/pdf/<文件指纹>/<页>_<宽>_v<版本>.jpg`，同一页只渲一次；
+一小时最多清理一次 14 天没动过的缓存。**渲染参数一改必须提升 `PDF_RENDER_VERSION`** —— 版本号同时
+进缓存文件名和 ETag，否则浏览器拿旧 ETag 复验会命中旧图（踩过：桌面端一直是旧尺寸）。
+依赖 `poppler-utils`（Alibaba Cloud Linux 官方源：`dnf install -y poppler-utils`，257KB）。
+没装也能跑，只是 PDF 预览会退化成「下载到本机看」。
 
 ## 账号与权限
 
@@ -42,6 +59,8 @@
 | 数据 | `/opt/zzfiles/data`（**不**进 git） |
 | 账号库 | `/opt/zzfiles/users.json`（600，**不**进 git） |
 | 会话密钥 | `/opt/zzfiles/session.key`（600，首次运行自动生成，**不**进 git；删掉=所有人重新登录） |
+| 渲染缓存 | `/opt/zzfiles/.cache/pdf`（PDF 页图缓存，可随时删，14 天自动清） |
+| 依赖 | `poppler-utils`（`pdfinfo` / `pdftoppm`，只为 PDF 预览；`dnf install -y poppler-utils`） |
 | 进程 | systemd `zzfiles`，监听 `127.0.0.1:8090`（外网只能经 nginx 进来） |
 | 反代 | nginx `location /zzmsgz/`，`client_max_body_size 2048m` + `proxy_request_buffering off` + `X-Forwarded-Proto $scheme`（**无** auth_basic）；服务靠这个头决定 Cookie 要不要加 `Secure` |
 | 凭据 | `/opt/zzfiles/CREDENTIALS.txt`（600），管理员 `zzm` |
@@ -121,6 +140,8 @@ python3 server.py --del-user someone
 
 - **docx / xlsx / pptx 不能在线预览**，只能下载。要做在线预览得引入转换工具链
   （LibreOffice 之类），服务器资源不够且会拖慢，没做。
+- PDF 是**逐页转图片**（不是真 PDF 阅读器）：不能选文字、不能搜索、没有目录跳转；
+  页数多的书首屏要等服务端渲第 1 页（实测 210 页的书 0.1s/页，可接受）。
 - 没有搜索、没有分片上传/断点续传；所有人共用同一个目录树（不分个人空间）。
 - 子账号的「上传」可以落在任何子目录里，只是不能覆盖、不能删改。
 - 会话 7 天到期需重新登录；没有「记住我」开关、没有登录失败次数限制（个人自用足够）。
