@@ -39,7 +39,6 @@ import os
 import re
 import shutil
 import socket
-import subprocess
 import sys
 import time
 import urllib.parse
@@ -62,19 +61,6 @@ SESSION_TTL = 7 * 24 * 3600
 # 本地把服务直接起在根路径（没有 nginx 前缀）时要设 ZZFILES_COOKIE_PATH=/
 COOKIE_PATH = os.environ.get("ZZFILES_COOKIE_PATH") or "/zzmsgz/"
 _session_key_cache = {"v": None}
-
-# PDF 预览：手机浏览器（尤其微信内置 WebView、Android Chrome）**不支持在 iframe 里内联渲染 PDF**，
-# 表现就是点开一片白。所以改由服务器用 poppler（pdfinfo/pdftoppm，Alibaba Cloud Linux 源里的
-# poppler-utils）把每一页渲成 JPEG，前端按需懒加载图片 —— 任何浏览器都能看。
-# 渲染结果落盘缓存，同一页只渲一次。
-PDF_CACHE_DIR = os.path.join(os.environ.get("ZZFILES_CACHE") or "/opt/zzfiles/.cache", "pdf")
-PDF_MAX_WIDTH = 2400
-PDF_DEFAULT_WIDTH = 1200
-PDF_TIMEOUT = 30
-# 渲染参数一旦改变（比如 -scale-to → -scale-to-x），必须提升这个版本号：
-# 它同时进缓存文件名和 ETag，否则浏览器会拿旧 ETag 复验命中旧图（踩过一次，桌面端一直是旧尺寸）。
-PDF_RENDER_VERSION = 2
-_pdf_cleanup_at = [0.0]
 
 # 认证结果内存缓存：每个请求都跑一遍 PBKDF2（~60ms）太亏，且一次页面加载要打 2-3 个接口。
 # 缓存 key 就是 Authorization 里那串 base64，用户增删/改密时整表清空，所以不会出现
@@ -230,101 +216,6 @@ def parse_session(token):
     if not hmac.compare_digest(want, sig):
         return None
     return user, fp
-
-
-def _pdf_env():
-    env = dict(os.environ)
-    env["LC_ALL"] = "C"   # pdfinfo 的输出按英文解析，别被系统语言带偏
-    return env
-
-
-def pdf_info(p):
-    """返回 (pages, width_pt, height_pt)。失败抛 ValueError。"""
-    exe = shutil.which("pdfinfo")
-    if not exe:
-        raise ValueError("服务器缺少 pdftoppm/pdfinfo（需安装 poppler-utils）")
-    try:
-        out = subprocess.check_output([exe, p], stderr=subprocess.STDOUT,
-                                      timeout=20, env=_pdf_env())
-    except subprocess.CalledProcessError as e:
-        raise ValueError("读取 PDF 失败（可能文件损坏或加密）")
-    except Exception as e:
-        raise ValueError("读取 PDF 失败: %s" % e)
-    pages, w, h = 0, 0.0, 0.0
-    for line in out.decode("utf-8", "replace").splitlines():
-        if line.startswith("Pages:"):
-            try:
-                pages = int(line.split(":", 1)[1].strip())
-            except ValueError:
-                pages = 0
-        elif line.startswith("Page size:"):
-            m = re.search(r"([\d.]+)\s*x\s*([\d.]+)", line)
-            if m:
-                w, h = float(m.group(1)), float(m.group(2))
-    if pages <= 0:
-        raise ValueError("这个 PDF 没有可显示的页")
-    return pages, w, h
-
-
-def pdf_cache_key(p):
-    st = os.stat(p)
-    raw = "%s|%d|%d" % (os.path.realpath(p), st.st_size, int(st.st_mtime))
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
-
-
-def render_pdf_page(p, page, width):
-    """把第 page 页渲成 JPEG 并缓存，返回 (jpeg 路径, 缓存键)。"""
-    exe = shutil.which("pdftoppm")
-    if not exe:
-        raise ValueError("服务器缺少 pdftoppm（需安装 poppler-utils）")
-    key = pdf_cache_key(p)
-    d = os.path.join(PDF_CACHE_DIR, key)
-    target = os.path.join(d, "%d_%d_v%d.jpg" % (page, width, PDF_RENDER_VERSION))
-    if os.path.isfile(target) and os.path.getsize(target) > 1024:
-        return target, key
-    if not os.path.isdir(d):
-        os.makedirs(d)
-    base = os.path.join(d, "t-%d-%d-%d" % (page, width, int(time.time() * 1000)))
-    # -singlefile：只写这一页并去掉页号后缀，文件名可预测，省得处理 001/0001 的补零差异
-    # ⚠️ 用 -scale-to-x（按宽度缩）而不是 -scale-to（按长边缩）：竖版 A4 按长边缩 1200
-    # 出来只有 813px 宽，桌面端 1150px 展示就会发虚。-scale-to-x 让 width 就是真实像素宽。
-    cmd = [exe, "-f", str(page), "-l", str(page), "-jpeg",
-           "-scale-to-x", str(width), "-scale-to-y", "-1",
-           "-jpegopt", "quality=82",
-           "-singlefile", p, base]
-    try:
-        subprocess.check_output(cmd, stderr=subprocess.STDOUT, timeout=PDF_TIMEOUT,
-                                env=_pdf_env())
-    except subprocess.CalledProcessError:
-        raise ValueError("渲染第 %d 页失败（页码超出范围？）" % page)
-    except Exception as e:
-        raise ValueError("渲染失败: %s" % e)
-    produced = base + ".jpg"
-    if not os.path.isfile(produced) or os.path.getsize(produced) < 1024:
-        raise ValueError("渲染结果异常")
-    os.replace(produced, target)
-    cleanup_pdf_cache()
-    return target, key
-
-
-def cleanup_pdf_cache():
-    """机会式清理：一小时最多跑一次，删掉 14 天没动过的渲染缓存。"""
-    now = time.time()
-    if now - _pdf_cleanup_at[0] < 3600:
-        return
-    _pdf_cleanup_at[0] = now
-    try:
-        if not os.path.isdir(PDF_CACHE_DIR):
-            return
-        for name in os.listdir(PDF_CACHE_DIR):
-            d = os.path.join(PDF_CACHE_DIR, name)
-            try:
-                if os.path.isdir(d) and now - os.path.getmtime(d) > 14 * 86400:
-                    shutil.rmtree(d, ignore_errors=True)
-            except OSError:
-                pass
-    except Exception:
-        pass
 
 
 def safe_path(rel):
@@ -551,11 +442,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._api_file(q.get("path", ""), inline=False)
             if p == "/api/raw":
                 return self._api_file(q.get("path", ""), inline=True)
-            if p == "/api/pdf/meta":
-                return self._api_pdf_meta(q.get("path", ""))
-            if p == "/api/pdf/page":
-                return self._api_pdf_page(q.get("path", ""), q.get("page", "1"),
-                                          q.get("w", ""))
             return self._err("未知接口", 404)
         except Forbidden as e:
             return self._err(str(e), 403)
@@ -760,50 +646,6 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 remain -= len(chunk)
-
-    # ---------- PDF 预览（服务器渲染成图片，手机端也能看） ----------
-    def _api_pdf_meta(self, rel):
-        p = safe_path(rel)
-        if not os.path.isfile(p) or not p.lower().endswith(".pdf"):
-            raise ValueError("不是 PDF 文件")
-        pages, w, h = pdf_info(p)
-        return self._json({"ok": True, "pages": pages,
-                           "w": round(w, 1), "h": round(h, 1),
-                           "renderer": bool(shutil.which("pdftoppm"))})
-
-    def _api_pdf_page(self, rel, page, width):
-        p = safe_path(rel)
-        if not os.path.isfile(p) or not p.lower().endswith(".pdf"):
-            raise ValueError("不是 PDF 文件")
-        try:
-            page = int(page)
-        except (TypeError, ValueError):
-            page = 1
-        try:
-            width = int(width)
-        except (TypeError, ValueError):
-            width = PDF_DEFAULT_WIDTH
-        page = max(1, page)
-        width = max(400, min(PDF_MAX_WIDTH, width))
-        target, key = render_pdf_page(p, page, width)
-        etag = '"%s-p%d-w%d-v%d"' % (key, page, width, PDF_RENDER_VERSION)
-        if self.headers.get("If-None-Match") == etag:
-            self.send_response(304)
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "private, no-cache")
-            self.end_headers()
-            return
-        with open(target, "rb") as f:
-            body = f.read()
-        self.send_response(200)
-        self.send_header("Content-Type", "image/jpeg")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("ETag", etag)
-        # private + no-cache：走 ETag 复验，既不重复渲染，也不会看到旧内容
-        self.send_header("Cache-Control", "private, no-cache")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
 
     def _api_mkdir(self, body):
         parent = safe_path(body.get("path", ""))
@@ -1128,9 +970,6 @@ PAGE = r"""<!DOCTYPE html>
   .viewer[hidden]{display:none}
   .viewer-h{display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px}
   .viewer-h b{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-  .viewer-acts{display:flex; gap:8px; align-items:center; flex:0 0 auto}
-  .vbtn{color:var(--accent); text-decoration:none; border:1px solid var(--line);
-    background:var(--panel2); border-radius:8px; padding:6px 10px; font-size:12px}
   .viewer-b{flex:1; min-height:0; display:flex; align-items:center; justify-content:center; overflow:auto}
   .viewer-b img{max-width:100%; max-height:100%; object-fit:contain}
   /* PDF 用 iframe 撑满弹层；背景留白（内置阅读器自带灰底） */
@@ -1140,18 +979,6 @@ PAGE = r"""<!DOCTYPE html>
     margin:0; width:100%; height:100%; overflow:auto; background:var(--panel);
     border:1px solid var(--line); border-radius:10px; padding:14px; font-size:13px;
     white-space:pre-wrap; word-break:break-word;
-  }
-  /* PDF 逐页图片 */
-  .pdf-pages{
-    width:100%; height:100%; overflow:auto; display:flex; flex-direction:column;
-    align-items:center; gap:10px; padding:2px;
-  }
-  .pdf-page{
-    width:100%; max-width:100%; height:auto; display:block; background:#fff; border-radius:4px;
-    box-shadow:0 2px 10px rgba(0,0,0,.45);
-  }
-  .pdf-tip,.pdf-fail{
-    color:var(--muted); text-align:center; padding:36px 14px; line-height:1.9; font-size:13px;
   }
   .toast{
     position:fixed; left:50%; bottom:26px; transform:translateX(-50%);
@@ -1208,13 +1035,7 @@ PAGE = r"""<!DOCTYPE html>
   <div class="empty" id="empty" hidden>这个文件夹是空的</div>
 </main>
 <div class="viewer" id="viewer" hidden>
-  <div class="viewer-h">
-    <b id="viewerName"></b>
-    <div class="viewer-acts">
-      <a id="viewerRaw" class="vbtn" href="#" target="_blank" rel="noopener" hidden>原始文件</a>
-      <button id="viewerClose">关闭</button>
-    </div>
-  </div>
+  <div class="viewer-h"><b id="viewerName"></b><button id="viewerClose">关闭</button></div>
   <div class="viewer-b" id="viewerBody"></div>
 </div>
 <div class="modal" id="usersModal" hidden>
@@ -1377,93 +1198,23 @@ PAGE = r"""<!DOCTYPE html>
       .catch(function(e){ toast('读取失败：' + e.message, true); entries = []; render(); });
   }
 
-  // PDF：服务器逐页渲成 JPEG（poppler），前端懒加载图片。
-  // 为什么不用 iframe / 内置阅读器：手机浏览器（微信内置 WebView、Android Chrome）
-  // 不内联渲染 PDF，只会给你一片白 —— 这就是「PDF 打开是白的」的真因。
-  function openPdf(path, name){
-    var v = $('viewer'), body = $('viewerBody');
-    $('viewerRaw').hidden = false;
-    $('viewerRaw').href = apiUrl('/raw', {path: path});
-    body.innerHTML = '<div class="pdf-tip">正在生成预览…</div>';
-    v.hidden = false;
-    // 按屏幕实际像素要图（手机 390×3 ≈ 1170，桌面 1200×1 = 1200），太糊或太大都不合适
-    var wantW = Math.round((window.innerWidth || 800) * (window.devicePixelRatio || 1));
-    wantW = Math.max(1000, Math.min(2000, wantW));
-    fetch(apiUrl('/pdf/meta', {path: path}), {credentials: 'same-origin'})
-      .then(function(r){ return r.json(); })
-      .then(function(d){
-        if (!d.ok) throw new Error(d.error || '无法生成预览');
-        var wrap = document.createElement('div');
-        wrap.className = 'pdf-pages';
-        var items = [];
-        for (var i = 1; i <= d.pages; i++){
-          var im = document.createElement('img');
-          im.className = 'pdf-page';
-          im.alt = '第 ' + i + ' 页';
-          im.setAttribute('data-src', apiUrl('/pdf/page', {path: path, page: i, w: wantW}));
-          // 先按页面比例占位，否则图没加载时高度是 0，滚动容器量不准 → 一次性拉一堆
-          if (d.w > 0 && d.h > 0) im.style.aspectRatio = d.w + ' / ' + d.h;
-          wrap.appendChild(im);
-          items.push(im);
-        }
-        body.innerHTML = '';
-        body.appendChild(wrap);
-        // 只在接近视口时才真的去取图：221 页全量拉就是几十 MB，手机流量顶不住。
-        // （只靠 img loading="lazy" 不够：浏览器给的预取边距很大，实测滑 2% 就下了 54 页）
-        function load(im){
-          if (im.getAttribute('data-loaded')) return;
-          im.setAttribute('data-loaded', '1');
-          im.src = im.getAttribute('data-src');
-        }
-        if (window.IntersectionObserver){
-          var io = new IntersectionObserver(function(entries){
-            for (var k = 0; k < entries.length; k++){
-              if (entries[k].isIntersecting){
-                load(entries[k].target);
-                io.unobserve(entries[k].target);
-              }
-            }
-          }, { root: wrap, rootMargin: '600px 0px' });
-          items.forEach(function(im){ io.observe(im); });
-          body.__io = io;      // 关弹层时 disconnect，避免残留观察器
-        } else {
-          for (var s = 0; s < Math.min(3, items.length); s++) load(items[s]);
-          wrap.addEventListener('scroll', function(){
-            var limit = wrap.scrollTop + wrap.clientHeight + 800;
-            for (var j = 0; j < items.length; j++){
-              if (!items[j].getAttribute('data-loaded') && items[j].offsetTop < limit) load(items[j]);
-            }
-          });
-        }
-      })
-      .catch(function(err){
-        body.innerHTML = '';
-        var box = document.createElement('div');
-        box.className = 'pdf-fail';
-        box.innerHTML = '这个 PDF 没法在线预览：' + esc(err.message) +
-          '<br><br><button class="primary" id="pdfDl">下载到本机看</button>';
-        body.appendChild(box);
-        $('pdfDl').onclick = function(){ location.href = apiUrl('/download', {path: path}); };
-      });
-  }
-
   function openViewer(e){
     var path = joinPath(cur, e.name);
     var n = e.name.toLowerCase();
     var v = $('viewer'), body = $('viewerBody');
     var rawUrl = apiUrl('/raw', {path: path});
     $('viewerName').textContent = e.name;
-    $('viewerRaw').hidden = true;
     body.innerHTML = '';
     if (/\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/.test(n)){
       var img = document.createElement('img');
       img.src = rawUrl;
       body.appendChild(img);
     } else if (/\.pdf$/.test(n)){
-      // ⚠️ 不能用 iframe 直接塞 PDF：手机浏览器（微信内置 WebView、Android Chrome）
-      // 不内联渲染 PDF，只会显示一片白。改成服务器逐页渲成图片，前端懒加载。
-      openPdf(path, e.name);
-      return;
+      // PDF 交给浏览器内置阅读器（服务端已支持 Range，不用整份下完才显示）
+      var fr = document.createElement('iframe');
+      fr.className = 'viewer-frame';
+      fr.src = rawUrl;
+      body.appendChild(fr);
     } else if (/\.(mp4|m4v|webm|ogv|mov)$/.test(n)){
       var vd = document.createElement('video');
       vd.className = 'viewer-media';
@@ -1708,14 +1459,8 @@ PAGE = r"""<!DOCTYPE html>
     uploadFiles(this.files);
     this.value = '';
   };
-  function closeViewer(){
-    var b = $('viewerBody');
-    if (b.__io){ try { b.__io.disconnect(); } catch (e) {} b.__io = null; }
-    $('viewer').hidden = true;
-    b.innerHTML = '';
-  }
-  $('viewerClose').onclick = closeViewer;
-  $('viewer').onclick = function(ev){ if (ev.target === this) closeViewer(); };
+  $('viewerClose').onclick = function(){ $('viewer').hidden = true; $('viewerBody').innerHTML = ''; };
+  $('viewer').onclick = function(ev){ if (ev.target === this) $('viewerClose').onclick(); };
 
   var drop = $('drop');
   ['dragenter','dragover'].forEach(function(t){
