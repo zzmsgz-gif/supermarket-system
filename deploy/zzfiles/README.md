@@ -20,8 +20,15 @@
 | `admin`（`zzm`） | 上传、查看、下载、重命名、删除、新建文件夹、管理账号 |
 | `guest`（网页里加的账号） | 上传、查看、下载。**不能**重命名/删除/新建文件夹、**不能覆盖已有同名文件**、看不到账号面板 |
 
-- 认证由服务自己做（HTTP Basic，`users.json` 存 PBKDF2-SHA256 哈希，600 权限，无明文），
-  nginx 只做反代。2026-11-30 之前是 nginx 的 htpasswd —— 那机制下所有账号权限一样，分不出角色。
+- 认证由服务自己做（`users.json` 存 PBKDF2-SHA256 哈希，600 权限，无明文），nginx 只做反代。
+  2026-11-30 之前是 nginx 的 htpasswd —— 那机制下所有账号权限一样，分不出角色。
+- **登录方式：表单登录 + Cookie 会话**（2026-12-04 起）。未登录访问页面会 302 到 `/zzmsgz/login`，
+  填用户名密码后发 `zzmsgz_sid` Cookie（HttpOnly + Secure + `Path=/zzmsgz/` + `SameSite=Lax`，
+  有效期 7 天）。同时仍接受 HTTP Basic（curl / 老书签可用）。
+  - 为什么不用 401 + `WWW-Authenticate`：**手机浏览器（尤其微信内置浏览器）弹不出那个原生密码框**，
+    用户只会看到一片空白 —— 这就是「手机端访问不了」的全部原因。表单哪都能用。
+  - Cookie 是无状态签名值 `user|exp|密码指纹|HMAC`，密钥在 `/opt/zzfiles/session.key`（600，
+    首次运行自动生成）。**改密码 / 删账号 → 密码指纹变了 → 旧 Cookie 立刻失效**；服务重启不影响登录态。
 - 鉴权在**服务端每个入口**统一做（`_whoami` + `_need_admin`），前端藏按钮只是不碍眼，不是安全边界。
 - 认证结果在内存缓存 5 分钟（省 PBKDF2 开销）；增删账号 / 改密码时整表清空，所以改动立刻生效。
 - 管理员身份只能从服务器命令行授予，网页里加的新账号一律是 `guest`，避免误操作把管理权限发出去。
@@ -34,8 +41,9 @@
 | 代码 | 服务器 `/opt/zzfiles/server.py`（本文件同步过去） |
 | 数据 | `/opt/zzfiles/data`（**不**进 git） |
 | 账号库 | `/opt/zzfiles/users.json`（600，**不**进 git） |
+| 会话密钥 | `/opt/zzfiles/session.key`（600，首次运行自动生成，**不**进 git；删掉=所有人重新登录） |
 | 进程 | systemd `zzfiles`，监听 `127.0.0.1:8090`（外网只能经 nginx 进来） |
-| 反代 | nginx `location /zzmsgz/`，`client_max_body_size 2048m` + `proxy_request_buffering off`（**无** auth_basic） |
+| 反代 | nginx `location /zzmsgz/`，`client_max_body_size 2048m` + `proxy_request_buffering off` + `X-Forwarded-Proto $scheme`（**无** auth_basic）；服务靠这个头决定 Cookie 要不要加 `Secure` |
 | 凭据 | `/opt/zzfiles/CREDENTIALS.txt`（600），管理员 `zzm` |
 | 日志 | `/var/log/zzfiles.log` |
 
@@ -58,12 +66,18 @@ bash deploy/aliyun/publish-zzfiles.sh
 ```bash
 T=$(mktemp -d)
 export ZZFILES_USERS=$T/users.json ZZFILES_ROOT=$T/data ZZFILES_PORT=8091
+# 本地服务直接起在根路径（没有 /zzmsgz/ 前缀），Cookie 的 Path 必须跟着改，
+# 否则浏览器认为 Cookie 不属于当前路径、直接丢弃 → 登录后又被弹回登录页。
+export ZZFILES_COOKIE_PATH=/
 mkdir -p "$T/data"
 printf 'adminpass\n' | python3 deploy/zzfiles/server.py --add-user zzm --admin
 printf 'guestpass\n' | python3 deploy/zzfiles/server.py --add-user bob
 python3 deploy/zzfiles/server.py
-# 浏览器开 http://127.0.0.1:8091/ ，用 zzm/adminpass 或 bob/guestpass
+# 浏览器开 http://127.0.0.1:8091/ → 跳 /login，用 zzm/adminpass 或 bob/guestpass 登录
 ```
+
+> `ZZFILES_COOKIE_PATH` 只在「不挂在子路径下」时才需要设；线上保持默认 `/zzmsgz/`，
+> 这样 Cookie 不会被带到超市系统的请求里。同理 `ZZFILES_SESSION_KEY` 可指定密钥文件位置。
 
 ## 改密码 / 加管理账号（服务器命令行）
 
@@ -99,6 +113,9 @@ python3 server.py --del-user someone
 - **guest 上传不许覆盖同名文件**：不然「只能上传」等于「能改别人任何东西」——
   发现自己传错了或想更新文件，先改个名字，或者让管理员删掉旧的。
 - **认证缓存在内存 5 分钟，但任何账号变更都会清空整表**：不会出现「删了账号、旧凭据还能用一阵」。
+  Cookie 会话同理 —— 绑了密码指纹，改密码/删账号立刻失效。
+- **手机端可用**：登录是表单（`/zzmsgz/login`），不依赖浏览器原生密码框，微信内置浏览器也能登；
+  登录态保留 7 天。手机上「拖拽/Ctrl+V」用不了，点一下上传区就是系统的选文件/拍照。
 
 ## 已知限制
 
@@ -106,5 +123,6 @@ python3 server.py --del-user someone
   （LibreOffice 之类），服务器资源不够且会拖慢，没做。
 - 没有搜索、没有分片上传/断点续传；所有人共用同一个目录树（不分个人空间）。
 - 子账号的「上传」可以落在任何子目录里，只是不能覆盖、不能删改。
+- 会话 7 天到期需重新登录；没有「记住我」开关、没有登录失败次数限制（个人自用足够）。
 - 无头浏览器（headless Chrome）没有内置 PDF 阅读器，会把 PDF 响应吞成 **204 空响应**；
   用无头浏览器验证 PDF 会误判成"页面白屏/接口坏了"，得用带界面的浏览器或只验 HTTP 头。

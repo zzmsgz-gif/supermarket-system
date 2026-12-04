@@ -52,6 +52,16 @@ BIND = os.environ.get("ZZFILES_BIND", "127.0.0.1")
 # 账号库：跟 server.py 放同一个目录，权限 600（只有 root 能读）
 USERS_FILE = os.environ.get("ZZFILES_USERS") or "/opt/zzfiles/users.json"
 
+# 会话签名密钥（首次运行时自动生成，600）。Cookie 是无状态的：
+# 值 = user|exp|密码指纹|HMAC，密码一改/账号一删，指纹对不上 → 旧 Cookie 立刻失效。
+SESSION_KEY_FILE = os.environ.get("ZZFILES_SESSION_KEY") or "/opt/zzfiles/session.key"
+SESSION_COOKIE = "zzmsgz_sid"
+SESSION_TTL = 7 * 24 * 3600
+# Cookie 作用域：线上挂在 /zzmsgz/ 下，就不让 Cookie 跟着超市的请求到处发。
+# 本地把服务直接起在根路径（没有 nginx 前缀）时要设 ZZFILES_COOKIE_PATH=/
+COOKIE_PATH = os.environ.get("ZZFILES_COOKIE_PATH") or "/zzmsgz/"
+_session_key_cache = {"v": None}
+
 # 认证结果内存缓存：每个请求都跑一遍 PBKDF2（~60ms）太亏，且一次页面加载要打 2-3 个接口。
 # 缓存 key 就是 Authorization 里那串 base64，用户增删/改密时整表清空，所以不会出现
 # 「删了账号但旧凭据还能用 5 分钟」这种漏洞。
@@ -152,6 +162,62 @@ def get_users():
     return _users_cache["data"]
 
 
+def get_session_key():
+    """会话签名密钥，首次调用时生成一次（32 字节随机，600）。"""
+    if _session_key_cache["v"]:
+        return _session_key_cache["v"]
+    key = os.environ.get("ZZFILES_SESSION_SECRET") or ""
+    if not key:
+        try:
+            with open(SESSION_KEY_FILE, "r") as f:
+                key = f.read().strip()
+        except (IOError, OSError):
+            key = ""
+        if not key:
+            key = binascii.hexlify(os.urandom(32)).decode()
+            try:
+                fd = os.open(SESSION_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    f.write(key)
+                sys.stderr.write("已生成会话密钥: %s\n" % SESSION_KEY_FILE)
+            except (IOError, OSError) as e:
+                sys.stderr.write("会话密钥写入失败（仅影响重启后 Cookie 失效）: %s\n" % e)
+    _session_key_cache["v"] = key
+    return key
+
+
+def pwd_fingerprint(stored_hash):
+    """密码指纹：绑进 Cookie，改密码/删账号后旧会话自动作废。"""
+    return hashlib.sha256((stored_hash or "").encode("utf-8")).hexdigest()[:12]
+
+
+def make_session(user, stored_hash):
+    exp = int(time.time()) + SESSION_TTL
+    payload = "%s|%d|%s" % (user, exp, pwd_fingerprint(stored_hash))
+    sig = hmac.new(get_session_key().encode("utf-8"), payload.encode("utf-8"),
+                   hashlib.sha256).hexdigest()
+    return payload + "|" + sig
+
+
+def parse_session(token):
+    """返回 (user, fp)，签名不对/过期返回 None。"""
+    parts = (token or "").split("|")
+    if len(parts) != 4:
+        return None
+    user, exp, fp, sig = parts
+    try:
+        if int(exp) < time.time():
+            return None
+    except ValueError:
+        return None
+    payload = "%s|%s|%s" % (user, exp, fp)
+    want = hmac.new(get_session_key().encode("utf-8"), payload.encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want, sig):
+        return None
+    return user, fp
+
+
 def safe_path(rel):
     """把 URL 里的相对路径映射到磁盘绝对路径，并挡住 `..` 逃逸。
 
@@ -166,6 +232,11 @@ def safe_path(rel):
     if real != root_real and not real.startswith(root_real + os.sep):
         raise ValueError("路径越界")
     return target
+
+
+def esc_html(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))
 
 
 def human(n):
@@ -214,6 +285,18 @@ class Handler(BaseHTTPRequestHandler):
         out["__path__"] = urllib.parse.unquote(parsed.path)
         return out
 
+    def _read_form_body(self):
+        """读 application/x-www-form-urlencoded（登录表单用）。"""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0 or n > 64 * 1024:
+            return {}
+        raw = self.rfile.read(n).decode("utf-8", "replace")
+        qs = urllib.parse.parse_qs(raw, keep_blank_values=True)
+        return dict((k, v[0]) for k, v in qs.items())
+
     def _read_json_body(self):
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -226,44 +309,107 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
 
     # ---------- 认证与鉴权 ----------
+    def _redirect(self, loc, extra=None):
+        # Location 一律用**相对路径**：服务在 nginx 后面挂在 /zzmsgz/ 下，
+        # 写死 "/login" 会被解析到域名根目录（跑到超市首页去）。
+        self.send_response(302)
+        self.send_header("Location", loc)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        if extra:
+            for k, v in extra.items():
+                self.send_header(k, v)
+        self.end_headers()
+
+    def _cookie(self, name):
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return ""
+
     def _unauth(self):
-        # 带 WWW-Authenticate 浏览器才会弹原生登录框；realm 保持 zzmsgz。
-        self._send(401, "需要登录：请输入用户名和密码", "text/plain; charset=utf-8",
-                   {"WWW-Authenticate": 'Basic realm="zzmsgz"'})
+        """没登录：页面跳登录表单，接口返回 401 JSON。
+
+        为什么不再靠 401 + WWW-Authenticate：**手机浏览器（尤其微信内置浏览器）
+        根本弹不出那个原生密码框**，用户只会看到一片空白 —— 2026-12-04 用户反馈
+        「手机端访问不了」就是这个原因。表单登录哪都能用。
+        """
+        p = urllib.parse.urlparse(self.path).path
+        if p in ("/", "/index.html"):
+            return self._redirect("login")
+        return self._json({"ok": False, "error": "未登录或登录已过期", "needLogin": True}, 401)
 
     def _whoami(self):
-        """校验 Basic Auth，返回 (username, role)；不通过则已发出 401 并返回 None。"""
+        """返回 (username, role)；未通过则已发出 401/跳转并返回 None。
+
+        两种凭据，Cookie 优先：
+          ① 会话 Cookie —— 表单登录发的，手机/微信内置浏览器唯一可行的方式
+          ② HTTP Basic —— curl、桌面浏览器里缓存的旧凭据，保持兼容
+        """
+        users = get_users()["users"]
+        sid = self._cookie(SESSION_COOKIE)
+        if sid:
+            got = parse_session(sid)
+            if got:
+                name, fp = got
+                u = users.get(name)
+                # 指纹对不上 = 期间改过密码或账号被删 → 当作未登录
+                if u and pwd_fingerprint(u.get("hash", "")) == fp:
+                    return name, (u.get("role") or "guest")
         hdr = self.headers.get("Authorization") or ""
-        if not hdr.lower().startswith("basic "):
-            self._unauth()
-            return None
-        token = hdr[6:].strip()
-        now = time.time()
-        hit = _auth_cache.get(token)
-        if hit and hit[2] > now:
-            return hit[0], hit[1]
-        try:
-            raw = base64.b64decode(token).decode("utf-8")
-        except Exception:
-            self._unauth()
-            return None
-        name, sep, pw = raw.partition(":")
-        if not sep:
-            self._unauth()
-            return None
-        u = get_users()["users"].get(name)
-        if not u or not verify_password(pw, u.get("hash", "")):
-            self._unauth()
-            return None
-        role = u.get("role") or "guest"
-        _auth_cache[token] = (name, role, now + AUTH_CACHE_TTL)
-        return name, role
+        if hdr.lower().startswith("basic "):
+            token = hdr[6:].strip()
+            now = time.time()
+            hit = _auth_cache.get(token)
+            if hit and hit[2] > now:
+                return hit[0], hit[1]
+            try:
+                raw = base64.b64decode(token).decode("utf-8")
+            except Exception:
+                raw = ""
+            name, sep, pw = raw.partition(":")
+            if sep:
+                u = users.get(name)
+                if u and verify_password(pw, u.get("hash", "")):
+                    role = u.get("role") or "guest"
+                    _auth_cache[token] = (name, role, now + AUTH_CACHE_TTL)
+                    return name, role
+        self._unauth()
+        return None
 
     def _need_admin(self, who):
         if who[1] != "admin":
             self._err("当前账号没有这个权限（只有管理员可以）", 403)
             return False
         return True
+
+    # ---------- 表单登录（手机端唯一可行的方式） ----------
+    def _login_page(self, err="", username=""):
+        return (LOGIN_PAGE
+                .replace("{{ERR}}", err)
+                .replace("{{USER}}", esc_html(username)))
+
+    def _clear_cookie(self):
+        return "%s=; Path=%s; Max-Age=0; HttpOnly; SameSite=Lax" % (SESSION_COOKIE, COOKIE_PATH)
+
+    def _api_login(self):
+        form = self._read_form_body()
+        name = (form.get("username") or "").strip()
+        pw = form.get("password") or ""
+        u = get_users()["users"].get(name)
+        if not u or not verify_password(pw, u.get("hash", "")):
+            return self._send(200, self._login_page(
+                '<div class="err">用户名或密码不对</div>', name), "text/html; charset=utf-8")
+        sid = make_session(name, u.get("hash", ""))
+        # Path 收到 /zzmsgz/（线上）：Cookie 不会跟着超市的请求到处发
+        cookie = "%s=%s; Path=%s; Max-Age=%d; HttpOnly; SameSite=Lax" % (
+            SESSION_COOKIE, sid, COOKIE_PATH, SESSION_TTL)
+        if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https":
+            cookie += "; Secure"
+        _auth_cache.clear()
+        return self._redirect("./", {"Set-Cookie": cookie})
 
     # ---------- 路由 ----------
     def do_GET(self):
@@ -272,6 +418,11 @@ class Handler(BaseHTTPRequestHandler):
         # 健康检查不鉴权，否则发布脚本/拨测得先备凭据；它不返回任何路径信息。
         if p == "/api/ping":
             return self._json({"ok": True, "app": "zzfiles", "time": int(time.time())})
+        # 登录/退出不需要已登录
+        if p == "/login":
+            return self._send(200, self._login_page(), "text/html; charset=utf-8")
+        if p == "/logout":
+            return self._redirect("login", {"Set-Cookie": self._clear_cookie()})
         who = self._whoami()
         if not who:
             return
@@ -318,6 +469,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         q = self._query()
         p = q["__path__"]
+        if p == "/login":
+            return self._api_login()
         who = self._whoami()
         if not who:
             return
@@ -687,6 +840,69 @@ def main():
     srv.serve_forever()
 
 
+LOGIN_PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1419">
+<title>登录 · 我的文件</title>
+<style>
+  :root{
+    --bg:#0f1419; --panel:#171d24; --panel2:#1e252e; --line:#2a3340;
+    --ink:#e6edf3; --muted:#8b98a8; --brand:#3fb950; --danger:#f85149; --accent:#58a6ff;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{
+    background:var(--bg); color:var(--ink);
+    font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    display:flex; align-items:center; justify-content:center; padding:22px;
+    -webkit-text-size-adjust:100%;
+  }
+  .card{width:100%; max-width:360px; background:var(--panel); border:1px solid var(--line);
+        border-radius:16px; padding:22px 20px 18px; box-shadow:0 12px 32px rgba(0,0,0,.35)}
+  h1{margin:0 0 4px; font-size:19px; letter-spacing:.5px}
+  .sub{margin:0 0 18px; color:var(--muted); font-size:12.5px}
+  label{display:block; font-size:12.5px; color:var(--muted); margin:14px 0 6px}
+  input{
+    width:100%; font:inherit; color:var(--ink); background:var(--panel2);
+    border:1px solid var(--line); border-radius:10px; padding:12px 13px;
+    -webkit-appearance:none; appearance:none;
+  }
+  input:focus{outline:none; border-color:var(--accent)}
+  button{
+    width:100%; margin-top:20px; font:inherit; font-weight:600; cursor:pointer;
+    background:var(--brand); color:#08130a; border:1px solid var(--brand);
+    border-radius:10px; padding:12px; -webkit-appearance:none;
+  }
+  button:active{background:#4ac35c}
+  .err{
+    margin:0 0 4px; padding:9px 11px; border-radius:9px; font-size:12.5px;
+    background:#2a1a1c; border:1px solid #5c2a2d; color:#ffb4ae;
+  }
+  .tip{margin:16px 0 0; color:var(--muted); font-size:12px; text-align:center; line-height:1.6}
+</style>
+</head>
+<body>
+<form class="card" method="post" action="login" autocomplete="on">
+  <h1>我的文件</h1>
+  <p class="sub">登录后可以上传、查看、下载文件</p>
+  {{ERR}}
+  <label for="u">用户名</label>
+  <input id="u" name="username" value="{{USER}}" autocomplete="username"
+         autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="用户名" required>
+  <label for="p">密码</label>
+  <input id="p" name="password" type="password" autocomplete="current-password"
+         placeholder="密码" required>
+  <button type="submit">登录</button>
+  <p class="tip">登录状态会保留 7 天<br>忘记密码请找管理员重置</p>
+</form>
+</body>
+</html>
+"""
+
+
 PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -794,6 +1010,8 @@ PAGE = r"""<!DOCTYPE html>
   @media(max-width:560px){
     .meta{display:none}
     .acts button{flex:1}
+    /* 退出按钮保持小尺寸，别跟主操作抢宽度 */
+    .acts #btnLogout{flex:0 0 auto}
   }
 </style>
 </head>
@@ -806,11 +1024,12 @@ PAGE = r"""<!DOCTYPE html>
     <button id="btnUsers" hidden>账号管理</button>
     <button id="btnUpload" class="primary">上传文件</button>
     <span class="who" id="who"></span>
+    <button id="btnLogout" title="退出登录">退出</button>
     <input type="file" id="fileInput" multiple hidden>
   </div>
 </header>
 <main>
-  <div class="drop" id="drop">把文件拖到这里上传（也可以直接 Ctrl+V 粘贴截图）</div>
+  <div class="drop" id="drop">点这里选文件上传 · 电脑上也能把文件拖进来，或 Ctrl+V 粘贴截图</div>
   <div class="progress" id="progressWrap" hidden><div class="bar" id="progressBar"></div><span id="progressText"></span></div>
   <div id="list"></div>
   <div class="empty" id="empty" hidden>这个文件夹是空的</div>
@@ -845,6 +1064,15 @@ PAGE = r"""<!DOCTYPE html>
   var me = {username:'', role:'guest', canManage:false};
 
   var $ = function(id){ return document.getElementById(id); };
+  // 会话过期（7 天）后所有接口都返回 401：统一跳登录页，别让用户对着空列表发呆。
+  // 只包 fetch；上传走 XHR，那里单独判一次。
+  var _fetch = window.fetch;
+  window.fetch = function(){
+    return _fetch.apply(window, arguments).then(function(r){
+      if (r && r.status === 401) location.href = 'login';
+      return r;
+    });
+  };
   function esc(s){ return String(s).replace(/[&<>"']/g, function(c){
     return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
 
@@ -1083,6 +1311,7 @@ PAGE = r"""<!DOCTYPE html>
         txt.textContent = '正在上传 ' + (idx + 1) + '/' + list.length + '：' + f.name + ' ' + pct + '%';
       };
       xhr.onload = function(){
+        if (xhr.status === 401){ location.href = 'login'; return; }
         var ok = false, msg = '';
         try { var d = JSON.parse(xhr.responseText); ok = d.ok; msg = d.error || ''; } catch (e) {}
         if (!ok){
@@ -1221,6 +1450,7 @@ PAGE = r"""<!DOCTYPE html>
   };
   $('btnMkdir').onclick = mkdir;
   $('btnUsers').onclick = openUsers;
+  $('btnLogout').onclick = function(){ location.href = 'logout'; };
   $('uAdd').onclick = addUser;
   $('usersClose').onclick = function(){ $('usersModal').hidden = true; };
   $('usersModal').onclick = function(ev){ if (ev.target === this) $('usersModal').hidden = true; };
