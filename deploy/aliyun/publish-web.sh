@@ -12,7 +12,7 @@
 #       SKIP_BUILD=1 bash deploy/aliyun/publish-web.sh   # 用现有 dist 直接发布
 set -euo pipefail
 
-SERVER="${SERVER:-root@8.218.154.150}"
+SERVER="${SERVER:-root@43.108.49.23}"
 WEBROOT="${WEBROOT:-/var/www/supermarket}"
 DIST="frontend/dist"
 SKIP_BUILD="${SKIP_BUILD:-0}"

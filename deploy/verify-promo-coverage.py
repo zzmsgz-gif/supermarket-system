@@ -30,7 +30,7 @@ import urllib.request
 # 默认打线上；本地验证用 VERIFY_BASE=http://localhost:8080/api VERIFY_LOCAL=1
 BASE = os.environ.get("VERIFY_BASE", "https://haomart.xyz/api")
 LOCAL = os.environ.get("VERIFY_LOCAL") == "1"
-SSH_HOST = "root@8.218.154.150"
+SSH_HOST = "root@43.108.49.23"
 DB = "supermarket_system"
 LOCAL_MYSQL_PASS = "zzmsgz"
 PY = sys.executable

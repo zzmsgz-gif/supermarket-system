@@ -5,7 +5,7 @@
 # 再只应用尚未落地的迁移。可重复运行。
 #
 # 用法（本机 Git Bash）：
-#   ssh root@8.218.154.150 'bash -s' < deploy/aliyun/apply-migrations-server.sh
+#   ssh root@43.108.49.23 'bash -s' < deploy/aliyun/apply-migrations-server.sh
 #
 # 覆盖 deploy/ 下当前全部待上线迁移（条件式，缺什么补什么）：
 #   freeze-points / refund-status / drop-freight / wallet-points-deducted / reconcile-frozen

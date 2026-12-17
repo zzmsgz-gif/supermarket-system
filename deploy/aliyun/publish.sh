@@ -3,7 +3,7 @@
 # 超市系统 - 本机一键发布到阿里云（Alibaba Cloud Linux 3）
 # 在本机 Git Bash 运行： bash deploy/aliyun/publish.sh
 #
-# 前置：服务器已跑过 deploy/aliyun/01-setup-server.sh，且能 ssh root@8.218.154.150
+# 前置：服务器已跑过 deploy/aliyun/01-setup-server.sh，且能 ssh root@43.108.49.23
 # 作用：本机构建 jar + 前端 dist → 上传校验 → 原子切换 → 重启 systemd 服务
 #
 # ⚠️ 停机原则（2026-10-28 / 2026-11-18 两次事故的经验）：
@@ -18,7 +18,7 @@
 set -euo pipefail
 
 # ===================== 按你的环境修改 =====================
-SERVER_HOST="root@8.218.154.150"
+SERVER_HOST="root@43.108.49.23"
 REMOTE_APP_DIR="/opt/supermarket"        # 后端 jar + uploads
 REMOTE_WEB_DIR="/var/www/supermarket"    # 前端静态目录（nginx root）
 RUN_USER="supermarket"

@@ -3,7 +3,7 @@
 # 条件式（幂等）迁移：先 introspect prod schema，只应用尚未落地的部分。
 # 可重复运行，不会因「列/约束已存在」而失败。
 #
-# 前置：export SUPERMARKET_DB_PASS='<prod密码>'，且能 ssh root@8.218.154.150
+# 前置：export SUPERMARKET_DB_PASS='<prod密码>'，且能 ssh root@43.108.49.23
 # 用法：bash deploy/aliyun/apply-migrations.sh
 #
 # 覆盖本仓库当前所有未提交/待上线迁移：
@@ -15,7 +15,7 @@
 # ============================================================
 set -euo pipefail
 
-SERVER_HOST="root@8.218.154.150"
+SERVER_HOST="root@43.108.49.23"
 DB="supermarket_system"
 MYPASS="${SUPERMARKET_DB_PASS:?请先 export SUPERMARKET_DB_PASS='<prod密码>'}"
 TS="$(date +%Y%m%d-%H%M%S)"

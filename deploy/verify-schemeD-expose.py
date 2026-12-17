@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 
 BASE = "https://haomart.xyz/api"
-HOST = "root@8.218.154.150"
+HOST = "root@43.108.49.23"
 TS = time.strftime("%m%d%H%M%S")
 A_USER = f"vschd_a_{TS}"
 C_USER = f"vschd_c_{TS}"

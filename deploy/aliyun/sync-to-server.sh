@@ -10,7 +10,7 @@
 # 如需改连接参数，改下面变量即可。
 set -euo pipefail
 
-SERVER="8.218.154.150"
+SERVER="43.108.49.23"
 SSH_KEY="$HOME/.ssh/id_ed25519"
 SSH="ssh -i $SSH_KEY root@$SERVER"
 DB="supermarket_system"

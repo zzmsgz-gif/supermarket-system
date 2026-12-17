@@ -8,7 +8,7 @@
 #   SKIP_BUILD=1 直接发布现有 dist（调试用）
 set -euo pipefail
 
-SERVER="${SERVER:-root@8.218.154.150}"
+SERVER="${SERVER:-root@43.108.49.23}"
 WEBROOT="${WEBROOT:-/var/www/supermarket}"
 LOCAL_DIST="miniprogram/dist/build/h5"
 SKIP_BUILD="${SKIP_BUILD:-0}"

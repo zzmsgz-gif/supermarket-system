@@ -22,7 +22,7 @@ TOKEN=$(curl -s -X POST "$BASE/auth/login" -H 'Content-Type: application/json' -
 AUTH="Authorization: Bearer $TOKEN"
 
 echo "== 3) 注入 余额24/冻结194（模拟超冻状态）=="
-ssh -o BatchMode=yes -o ConnectTimeout=15 root@8.218.154.150 'bash -s' -- "$USER" <<'EOF' 2>&1 | grep -v "WARNING\|post-quantum\|openssh.com\|upgraded\|Using a password"
+ssh -o BatchMode=yes -o ConnectTimeout=15 root@43.108.49.23 'bash -s' -- "$USER" <<'EOF' 2>&1 | grep -v "WARNING\|post-quantum\|openssh.com\|upgraded\|Using a password"
 UN="$1"
 ENVLINE="$(systemctl show supermarket -p Environment | sed 's/^Environment=//')"
 U="$(printf '%s\n' "$ENVLINE" | tr ' ' '\n' | sed -n 's/^DB_USERNAME=//p' | head -1)"

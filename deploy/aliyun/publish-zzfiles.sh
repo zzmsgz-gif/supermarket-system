@@ -8,7 +8,7 @@
 # 用法：bash deploy/aliyun/publish-zzfiles.sh
 set -euo pipefail
 
-SERVER="${SERVER:-root@8.218.154.150}"
+SERVER="${SERVER:-root@43.108.49.23}"
 REMOTE_DIR="${REMOTE_DIR:-/opt/zzfiles}"
 SERVICE="${SERVICE:-zzfiles}"
 HEALTH="${HEALTH:-http://127.0.0.1:8090/api/ping}"

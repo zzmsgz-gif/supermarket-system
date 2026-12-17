@@ -1,6 +1,6 @@
 # 超市系统 · 阿里云 ECS 部署（Alibaba Cloud Linux 3.2104）
 
-目标机器：`8.218.154.150`（Alibaba Cloud Linux 3.2104 LTS 64 位，RHEL8 系）
+目标机器：`43.108.49.23`（Alibaba Cloud Linux 3.2104 LTS 64 位，RHEL8 系）
 架构：一台机跑全套 —— nginx 托管前端 `dist` + 反代 `/api` 到 Spring Boot :8080 + MySQL 8 同机。
 **不用 OSS**：`application-prod.yml` 里 `storage.type: local` 已硬编码，上传文件落本机
 `/opt/supermarket/uploads`，经 `/api/uploads/**` 由后端直接返回。
@@ -17,15 +17,15 @@
 ## 1. 把安装脚本和 SQL 传到服务器（本机 Git Bash）
 ```bash
 cd "D:/supermarket system"
-scp deploy/init.sql                 root@8.218.154.150:/tmp/init.sql
-scp deploy/aliyun/01-setup-server.sh root@8.218.154.150:/tmp/
-scp deploy/aliyun/supermarket.conf   root@8.218.154.150:/tmp/
-scp deploy/aliyun/supermarket.service root@8.218.154.150:/tmp/
+scp deploy/init.sql                 root@43.108.49.23:/tmp/init.sql
+scp deploy/aliyun/01-setup-server.sh root@43.108.49.23:/tmp/
+scp deploy/aliyun/supermarket.conf   root@43.108.49.23:/tmp/
+scp deploy/aliyun/supermarket.service root@43.108.49.23:/tmp/
 ```
 
 ## 2. 服务器上执行初始化
 ```bash
-ssh root@8.218.154.150
+ssh root@43.108.49.23
 cd /tmp && bash 01-setup-server.sh
 ```
 脚本会：装 JDK17/MySQL8/nginx → 导入 `init.sql`（建库建表 + 种子，utf8mb4）→ 建 `supermarket` 库账号
@@ -46,10 +46,10 @@ bash deploy/aliyun/publish.sh
 
 ## 4. 验收
 ```bash
-curl -I http://8.218.154.150/                  # 200
-curl -s  http://8.218.154.150/api/products?size=1 | head -c 200   # 有 JSON
+curl -I http://43.108.49.23/                  # 200
+curl -s  http://43.108.49.23/api/products?size=1 | head -c 200   # 有 JSON
 ```
-浏览器打开 `http://8.218.154.150`：注册账号（应收到新人券）→ 加购 → 下单 → 付款。
+浏览器打开 `http://43.108.49.23`：注册账号（应收到新人券）→ 加购 → 下单 → 付款。
 管理员：登录后进 `/admin`（口令重置见下节）。
 
 ## 本机实测记录（2026-10-02 首次部署时的实际情况）

@@ -4,7 +4,7 @@
 # 用法：以 root 在服务器上执行一次
 #   bash 01-setup-server.sh
 # 前置：把本仓库 deploy/init.sql 传到服务器 /tmp/init.sql
-#   （本机 Git Bash： scp deploy/init.sql root@8.218.154.150:/tmp/）
+#   （本机 Git Bash： scp deploy/init.sql root@43.108.49.23:/tmp/）
 # ============================================================
 set -euo pipefail
 

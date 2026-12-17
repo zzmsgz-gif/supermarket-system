@@ -15,7 +15,7 @@
 # 可用环境变量覆盖：SM_HOST / SM_APP_DIR
 set -uo pipefail
 
-HOST="${SM_HOST:-root@8.218.154.150}"
+HOST="${SM_HOST:-root@43.108.49.23}"
 APP_DIR="${SM_APP_DIR:-/opt/supermarket}"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=25)
 

@@ -23,7 +23,7 @@ echo "USER=$USER PASS=$PASS TOKEN=$TOKEN UID=$MYUID"
 echo "$LOGIN" | python3 -c "import sys,json;d=json.load(sys.stdin);print(json.dumps(d['data']['user']))" > /tmp/e2epager_user.json
 
 echo "== 3) 注入 50 条流水(强制 3 页) =="
-ssh -o BatchMode=yes -o ConnectTimeout=15 root@8.218.154.150 'bash -s' <<EOF 2>&1 | grep -v "WARNING\|post-quantum\|openssh.com\|upgraded\|Using a password"
+ssh -o BatchMode=yes -o ConnectTimeout=15 root@43.108.49.23 'bash -s' <<EOF 2>&1 | grep -v "WARNING\|post-quantum\|openssh.com\|upgraded\|Using a password"
 ENVLINE="\$(systemctl show supermarket -p Environment | sed 's/^Environment=//')"
 U="\$(printf '%s\n' "\$ENVLINE" | tr ' ' '\n' | sed -n 's/^DB_USERNAME=//p' | head -1)"
 P="\$(printf '%s\n' "\$ENVLINE" | tr ' ' '\n' | sed -n 's/^DB_PASSWORD=//p' | head -1)"

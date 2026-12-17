@@ -12,10 +12,10 @@
 #   ./clean-test-user.sh <username>              # 先打印将删除的内容，再执行
 #   ./clean-test-user.sh <username> --dry-run    # 只打印，不删
 #
-# 可用环境变量覆盖：SM_HOST（默认 root@8.218.154.150）、SM_DB（默认 supermarket_system）
+# 可用环境变量覆盖：SM_HOST（默认 root@43.108.49.23）、SM_DB（默认 supermarket_system）
 set -uo pipefail
 
-HOST="${SM_HOST:-root@8.218.154.150}"
+HOST="${SM_HOST:-root@43.108.49.23}"
 DB="${SM_DB:-supermarket_system}"
 NAME="${1:-}"
 MODE="${2:-}"
