@@ -438,6 +438,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._api_users_list()
             if p == "/api/list":
                 return self._api_list(q.get("path", ""))
+            if p == "/api/dirs":
+                return self._api_dirs()
             if p == "/api/download":
                 return self._api_file(q.get("path", ""), inline=False)
             if p == "/api/raw":
@@ -489,6 +491,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._need_admin(who):
                     return
                 return self._api_rename(body)
+            if p == "/api/move":
+                if not self._need_admin(who):
+                    return
+                return self._api_move(body)
             if p == "/api/users":
                 if not self._need_admin(who):
                     return
@@ -687,6 +693,45 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("同名已存在")
         os.rename(p, dest)
         return self._json({"ok": True, "name": name})
+
+    def _api_dirs(self):
+        """所有目录（相对根的路径，用 / 分隔；根目录是 ""）—— 给「移动到」弹窗选目标用。
+        跳过隐藏目录（.cache 之类）与符号链接目录（避免跨出生效目录）。"""
+        out = [""]
+        for dirpath, dirnames, _files in os.walk(ROOT):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d))
+            )
+            rel = os.path.relpath(dirpath, ROOT).replace(os.sep, "/")
+            if rel != ".":
+                out.append(rel)
+        return self._json({"ok": True, "dirs": out})
+
+    def _api_move(self, body):
+        """把文件/文件夹移动到另一个目录（原地不动、不能移进自身子目录、目标不能重名）。"""
+        p = safe_path(body.get("path", ""))
+        if not os.path.exists(p):
+            raise ValueError("要移动的文件不存在")
+        if os.path.realpath(p) == os.path.realpath(ROOT):
+            raise ValueError("不能移动根目录")
+        # to 为空串 = 根目录（safe_path("") 校验根存在）
+        dest_dir = safe_path(body.get("to", ""))
+        if not os.path.isdir(dest_dir):
+            raise ValueError("目标文件夹不存在")
+        name = os.path.basename(p)
+        dest = os.path.join(dest_dir, name)
+        if os.path.abspath(dest) == os.path.abspath(p):
+            raise ValueError("它已经在这个文件夹里了")
+        # 文件夹不能移进自己或自己的子目录（否则 realpath 变成自身，os.rename 会出错/丢东西）
+        rs = os.path.realpath(p)
+        rd = os.path.realpath(dest_dir)
+        if os.path.isdir(p) and (rd == rs or rd.startswith(rs + os.sep)):
+            raise ValueError("不能把文件夹移动到它自己里面")
+        if os.path.exists(dest):
+            raise ValueError("目标位置已有同名文件或文件夹")
+        os.rename(p, dest)
+        return self._json({"ok": True, "name": name, "to": body.get("to", "")})
 
     # ---------- 账号管理（仅管理员） ----------
     def _api_users_list(self):
@@ -1007,6 +1052,11 @@ PAGE = r"""<!DOCTYPE html>
   .urow button{padding:4px 8px; font-size:12px; border-radius:6px}
   .umsg{font-size:12px; min-height:18px; margin-top:10px; color:var(--brand)}
   .umsg.err{color:var(--danger)}
+  .dir-list{max-height:48vh; overflow:auto; border:1px solid var(--line); border-radius:8px;
+            padding:2px 10px; margin-bottom:4px}
+  .dir-list .urow{border-bottom:1px solid var(--line)}
+  .dir-list .urow:last-child{border-bottom:none}
+  .dir-list .empty{padding:14px 0}
   @media(max-width:560px){
     .meta{display:none}
     .acts button{flex:1}
@@ -1052,6 +1102,16 @@ PAGE = r"""<!DOCTYPE html>
     </div>
     <div id="uList"></div>
     <div class="umsg" id="uMsg"></div>
+  </div>
+</div>
+
+<!-- 「移动到文件夹」弹窗：列出全部文件夹，点一下「移到这里」即可（手机也能用，不依赖拖拽） -->
+<div class="modal" id="moveModal" hidden>
+  <div class="modal-box">
+    <div class="modal-h"><b>移动到文件夹</b><button id="moveClose">关闭</button></div>
+    <p class="hint" id="moveHint"></p>
+    <div class="dir-list" id="dirList"></div>
+    <div class="umsg" id="moveMsg"></div>
   </div>
 </div>
 <script>
@@ -1166,6 +1226,11 @@ PAGE = r"""<!DOCTYPE html>
         }
         // 重命名 / 删除只有管理员能用；普通账号看到的列表是干净的（服务端也会再拦一次）
         if (me.canManage){
+          var bMv = document.createElement('button');
+          bMv.textContent = '移动';
+          bMv.onclick = function(){ openMove(e); };
+          op.appendChild(bMv);
+
           var bRn = document.createElement('button');
           bRn.textContent = '重命名';
           bRn.onclick = function(){ doRename(e); };
@@ -1244,6 +1309,71 @@ PAGE = r"""<!DOCTYPE html>
       return;
     }
     v.hidden = false;
+  }
+
+  // ---------- 移动到文件夹（管理员） ----------
+  // 选目标用弹窗列全部文件夹点一下，不依赖拖拽/手打路径（手机上也能用）。
+  var moveEntry = null;
+
+  function openMove(e){
+    moveEntry = e;
+    var srcPath = joinPath(cur, e.name);
+    $('moveHint').textContent = '把「' + e.name + '」移动到哪个文件夹？';
+    $('moveMsg').textContent = '';
+    $('moveMsg').className = 'umsg';
+    var box = $('dirList');
+    box.innerHTML = '<div class="empty">加载中…</div>';
+    $('moveModal').hidden = false;
+    fetch(API + '/dirs', {credentials: 'same-origin'})
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        if (!d.ok){ box.innerHTML = ''; $('moveMsg').textContent = d.error || '读取失败'; return; }
+        box.innerHTML = '';
+        var dirs = d.dirs || [];
+        for (var i = 0; i < dirs.length; i++){
+          (function(dp){
+            var row = document.createElement('div');
+            row.className = 'urow';
+            var nm = document.createElement('div');
+            nm.className = 'un';
+            nm.textContent = dp === '' ? '根目录' : dp;
+            row.appendChild(nm);
+            // 不能选的目标：已经是当前所在目录；文件夹自身及其子目录（移进去等于丢东西）
+            var inside = e.dir && (dp === srcPath || dp.indexOf(srcPath + '/') === 0);
+            if (dp === cur || inside){
+              var tag = document.createElement('span');
+              tag.className = 'ur';
+              tag.textContent = dp === cur ? '当前所在' : '在它里面';
+              row.appendChild(tag);
+            } else {
+              var b = document.createElement('button');
+              b.textContent = '移到这里';
+              b.onclick = function(){ doMove(dp); };
+              row.appendChild(b);
+            }
+            box.appendChild(row);
+          })(dirs[i]);
+        }
+      })
+      .catch(function(err){ box.innerHTML = ''; $('moveMsg').textContent = '读取失败：' + err.message; });
+  }
+
+  function doMove(destDir){
+    if (!moveEntry) return;
+    var src = joinPath(cur, moveEntry.name);
+    fetch(API + '/move', {
+      method: 'POST', credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({path: src, to: destDir || ''})
+    }).then(function(r){ return r.json(); }).then(function(d){
+      if (!d.ok){
+        $('moveMsg').textContent = d.error || '移动失败';
+        return;
+      }
+      $('moveModal').hidden = true;
+      toast('已移动到' + (destDir ? '「' + destDir + '」' : '根目录'));
+      load(cur);
+    }).catch(function(err){ $('moveMsg').textContent = '移动失败：' + err.message; });
   }
 
   function doRemove(e){
@@ -1454,6 +1584,8 @@ PAGE = r"""<!DOCTYPE html>
   $('uAdd').onclick = addUser;
   $('usersClose').onclick = function(){ $('usersModal').hidden = true; };
   $('usersModal').onclick = function(ev){ if (ev.target === this) $('usersModal').hidden = true; };
+  $('moveClose').onclick = function(){ $('moveModal').hidden = true; };
+  $('moveModal').onclick = function(ev){ if (ev.target === this) $('moveModal').hidden = true; };
   $('btnUpload').onclick = function(){ $('fileInput').click(); };
   $('fileInput').onchange = function(){
     uploadFiles(this.files);
